@@ -1,0 +1,123 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+The sections from "What this project is" to "Coding conventions" are the owner's rules, dictated on 2026-12-15. Lines that start with "Note:" were added when the rules were checked against the documentation and the installed packages. Numbers in parentheses are sections of [CONTRACT.md](CONTRACT.md).
+
+## What this project is
+
+VibeMail Engine is a data liberation sync engine. It extracts Outlook mail via Microsoft Graph (OAuth2, delegated, personal Microsoft account) into Supabase, exposes a REST API at `/api/v1`, and is deployed to Vercel serverless functions.
+
+Note: its client is the VibeMail web UI, which is built separately (1).
+
+## Stack
+
+Node 26, TypeScript strict mode, `@azure/msal-node`, `@microsoft/microsoft-graph-client`, the Supabase JS client, Jest with supertest, Vercel.
+
+Note: the owner first named Node 20 and then agreed to 26, because Vercel no longer accepts 20 and the Supabase and Graph clients need 22 or later (D13 in 10.1).
+
+## The two-session architecture
+
+- The **server logic session** works on the `main` branch and owns `src/` and `api/`.
+- The **schema session** works on the `schema` branch and owns `supabase/` and `types/`.
+
+Note: the owner first named `migrations/` and then agreed to `supabase/`, with the migrations in `supabase/migrations/`, because the Supabase CLI reads them from no other folder (D26 in 10.1). The contract gives every file outside these four folders, such as `tests/`, `package.json` and `vercel.json`, to the server logic session. The schema session leaves them alone (7.1).
+
+## Sequencing rule
+
+The schema session cannot be merged until the server logic tests pass.
+
+## Never-do rules
+
+- Never use `any` as a TypeScript type.
+- Never poll Graph for new messages. Use change-notification webhooks. (Delta fetches triggered by a notification are allowed.)
+- Never store OAuth access or refresh tokens in plaintext, and always persist the rotated refresh token after every refresh.
+- Never call Graph except through the token layer (MSAL plus the Supabase token store) that handles refresh.
+- Never write to `src/db/` from the schema session.
+- Never merge the schema session before `npm test` exits 0.
+- Never hardcode credentials.
+- Never skip the webhook `validationToken` handshake or the `clientState` check.
+- Never let a subscription expire. Renewal runs from the cron endpoint.
+
+Note: there is one case the engine cannot prevent. When Microsoft no longer honours an account's grant, there is no token to renew its subscription with. That subscription runs out, and the next sign-in creates a new one (5.13).
+
+## Coding conventions
+
+- All errors use the CONTRACT.md error envelope shape (3.1).
+- Cursor-based pagination on all list endpoints.
+- `/api/v1` base path on all client endpoints.
+- JWT Bearer token authentication on all endpoints except the OAuth callback.
+- The Graph webhook endpoint lives at `/webhook/graph`, not under `/api/v1`.
+
+Note: three more routes cannot carry a user's JWT and are authenticated in their own way. The login route that starts sign-in is public, because the user has no JWT yet. The webhook is called by Microsoft and is checked by `clientState`. The cron endpoint is called by Vercel and is checked by `CRON_SECRET`.
+
+## The contract and the build sequence
+
+- [CONTRACT.md](CONTRACT.md) is the specification for everything the rules above do not settle. Only the owner changes it. If something cannot be built as written, stop and tell the owner.
+- [build_sequence.md](build_sequence.md) lists the eight units of the build in order, with one check each. The owner confirms a unit's check before the next unit starts.
+
+The contract is about 1,700 lines long, so read the sections a task needs: 3 for any endpoint or call to Microsoft, 4 for the endpoint itself, 5 for anything that changes the stored mail, 6 for anything that touches the database, 7 and 8.1 to 8.4 before starting a build session, and 8.5 for the function files and `vercel.json`. Section 10 gives the reason for each choice.
+
+## State of the repository, 2026-12-15
+
+There is no source code yet. Commit `c543970` added dependencies and configuration. Most of what follows is settled by unit 1 (7.7). Remove a line from this section once it is.
+
+- The intended layout exists only as empty folders in the owner's working copy, because git does not track empty folders: `api/v1/auth/microsoft/`, `api/v1/messages/`, `api/webhook/` and `api/cron/`; `src/providers/graph/`, `src/sync/`, `src/send/`, `src/webhook/`, `src/cron/`, `src/db/`, `src/middleware/` and `src/types/`; `tests/unit/` and `tests/integration/`. There is also `src/providers/imap/`, although Graph is the only provider the contract builds (7.6).
+- `.env.example` and the table in 8.1 use the same names. The file still lacks `ALLOWED_EMAILS` and the three `TEST_SUPABASE_…` variables, and it lists one that the engine does not read: `GRAPH_WEBHOOK_CLIENT_STATE` is a single fixed value, while each subscription gets its own random one (5.4).
+- `.gitignore` covers `.env` but not `.env.local`, and its last line is a stray `EOF`. Widen it before anything writes secrets to that file.
+- `package.json` has no scripts, so `npm test` fails, and no `engines`. There is no Jest configuration and no linter. `@vercel/functions`, which provides `waitUntil`, is not installed.
+- Neither `ts-jest` 29.4.15 nor `ts-node` 10.9.2 runs on the installed TypeScript 7.0.2, so no TypeScript test can run. The error from `ts-jest` names a fix: install TypeScript 7 as `@typescript/native`, and alias `typescript` to `@typescript/typescript6`.
+- For the same reason `npm ci` works only where npm is set to `legacy-peer-deps`, as the owner's machine is. With npm's default settings it stops with `ERESOLVE`, so a build on Vercel can be expected to fail as well.
+- `tsconfig.json` sets `rootDir` to `./src`, so the type check fails on the first file in `api/` and on the first import from `types/` (TS6059). It also sets no `types` option, and TypeScript 7 then does not know `process` (TS2591).
+- `vercel dev` and `vercel build` stop on the owner's machine with `EPERM: operation not permitted, symlink`, because Windows Developer Mode is off (8.2). Only the owner changes Windows settings. Until it is on, nothing in 8.5 has been tried under `vercel dev`.
+
+## Commands
+
+```bash
+npx tsc --noEmit                                   # type check
+npx jest                                           # tests
+npx jest path/to/file.test.ts                      # one file
+npx jest path/to/file.test.ts -t "name of a test"  # one test
+npx vercel dev                                     # run the engine locally
+```
+
+- The contract fixes two script names. `npm test` needs no database and no network, which is what lets it pass before the schema is merged. `npm run test:db` runs the database tests on a Supabase instance kept for tests, which they may empty (7.2, 8.3).
+- `vercel schedules invoke <name>` runs a schedule in production unless `--local` is given.
+- `vercel pull` and `vercel env pull` write secrets to disk. Run them only when the owner asks, and only into a git-ignored path (8.1, 8.5).
+
+## Architecture
+
+Each endpoint is a Vercel function in `api/`, and the logic behind it is in `src/`. The files, their paths and `vercel.json` are in 8.5. A handler takes a web-standard `Request` and returns a `Response`. Two boundaries matter:
+
+- **The provider**, in `src/providers/`, is the only code that sends requests to Microsoft. The token layer is part of it: MSAL, with its cache encrypted in the database (3.3). It covers the fourteen operations in 7.6, takes and returns the engine's own shapes, and keeps Graph's JSON and status codes to itself. Tests fake Microsoft below it, at the HTTP boundary, so the Graph implementation is tested too. Only webhook payloads are read outside it.
+- **The database code**, in `src/db/`, is the only code that uses the Supabase client. It sits behind interfaces with in-memory versions for the tests (7.2). Until the schema is merged, the two sessions meet only in section 6 and in the development and test databases, which carry the draft migrations.
+
+How mail moves:
+
+- **The mirror.** The database holds the Inbox, Archive and the folders the user created, each from its newest 50 messages onward. Sent Items, Drafts, Deleted Items and Junk Email are never synced (5.1, 5.2).
+- **Reading.** The message list, a single message and the folder list come from the database and never call Graph (4.2, 4.6, 4.7).
+- **Writing.** Send goes to Graph and stores nothing (4.3). Mark-as-read changes Outlook first, then the row (4.4).
+- **Changes in Outlook.** Each account has one subscription, and it covers the whole mailbox (5.4). A notification, like a delta entry, only says which message changed. The engine fetches that message by id, then stores it or removes its row, whatever the change type. The contract calls this "applying an id" (5.7).
+- **The first sign-in.** The callback loads the folder tree, creates the subscription and syncs the Inbox before it redirects. A catch-up then loads the other folders in the background (5.3).
+- **Catch-up.** One routine renews the subscription, sets up the folders that are not loaded yet, and brings the others up to date through their delta links. It runs only when something has requested it. Nothing polls for messages (5.10).
+- **The cron endpoint.** Once a day it renews the subscriptions and refreshes the folder tree, because Graph sends no notifications for folders (4.9, 5.13).
+
+Naming, validation and typed errors follow the owner's `my-standards:api-endpoints` skill. Its router layout (`src/routes/`, `src/controllers/`) and its page-based pagination do not apply here.
+
+## Contract rules that are easy to break
+
+- Every request for messages or folders, and every subscription creation, carries `Prefer: IdType="ImmutableId"`. Without it a message gets a new id when it moves to another folder (3.4).
+- The webhook notes a delivery in the database, answers `202`, and only then sends requests to Graph. Microsoft does not send an accepted delivery again. Work that follows a response is kept alive with `waitUntil` (4.8).
+- While serving the UI, a Graph call is not retried, except once after a `401`. This matters most for a send, because the message could go out twice. `@microsoft/microsoft-graph-client` breaks this by default: its retry middleware repeats `429`, `503` and `504` up to three times, `POST` included (3.4, 4.3).
+- The `nonce` of a sign-in goes into the request object of MSAL's `acquireTokenByCode`. Without it there, every sign-in fails with `nonce_mismatch` (4.1).
+- MSAL never hands out the refresh token. What is stored is its whole cache, encrypted, and it is saved before the new access token is used (3.3).
+- MSAL is asked for a token with the scopes as Microsoft returned them, from `accounts.granted_scopes`. With any other spelling it finds no cached token and refreshes on every call, without an error (3.3).
+- Every write of a message carries `fetchedAt`. An older copy never replaces a newer one, and a removal that rests on an older answer never deletes one (5.12).
+- The Supabase client sends one statement per call and has no transactions. The upsert of messages, the replacement of a folder's messages and the storing of the folder tree therefore go through the three SQL functions in 6.8. Any other write that depends on a condition is one `update` or `delete` with a filter. The client also returns at most 1,000 rows and does not say that it has cut off the rest (6.7).
+- Every query on `messages` or `folders` filters by `account_id` (6.7). The Supabase service role bypasses Row Level Security, so nothing else enforces this.
+- A table, column or SQL function that section 6 does not list needs the owner's word first.
+- No file in `api/` has a parameter in its name, such as `[id].ts`. The rewrite that answers unknown paths would take its requests (8.5).
+- Tokens, cookies, secrets, `clientState`, `validationToken` and message bodies are never logged (3.7).
+- `.skip`, `.todo` and `.only` do not appear in the tests (2.2).
+- The owner approves the merge of the schema branch, every migration of the production database and every production deployment. A session pushes only when the owner asks (7.1, 8.4). From unit 1 on, `vercel.json` keeps a push from deploying anything. Until then, a Vercel project that is connected to this repository would deploy every push to `main` (8.5).
+- `main` is a single line of history. The schema branch is rebased onto it and merged by fast-forward. Commit messages follow Conventional Commits, and no fixup or work-in-progress commit reaches `main` (7.4).
