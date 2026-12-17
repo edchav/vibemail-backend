@@ -1,4 +1,34 @@
 {
+  "name": "vibemail-backend",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "db:push": "supabase db push --remote",
+    "db:types": "supabase gen types typescript --remote > src/types/database.ts",
+    "build": "npx tsc",
+    "test": "jest --runInBand",
+    "dev": "ts-node src/index.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/edchav/vibemail-backend.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": "26.x"
+  },
+  "bugs": {
+    "url": "https://github.com/edchav/vibemail-backend/issues"
+  },
+  "homepage": "https://github.com/edchav/vibemail-backend#readme",
   "dependencies": {
     "@azure/msal-node": "^7.2.4",
     "@microsoft/microsoft-graph-client": "^3.1.0",
@@ -11,11 +41,12 @@
   },
   "devDependencies": {
     "@microsoft/microsoft-graph-types": "^2.43.1",
+    "@swc/core": "^1.16.31",
+    "@swc/jest": "^0.2.39",
     "@types/jest": "^30.0.0",
     "@types/supertest": "^7.2.1",
     "jest": "^30.5.2",
     "supertest": "^7.3.2",
-    "ts-jest": "^29.4.15",
     "vercel": "^69.2.0"
   },
   "allowScripts": {
