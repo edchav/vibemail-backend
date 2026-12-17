@@ -10,18 +10,22 @@ VibeMail Engine is a data liberation sync engine. It extracts Outlook mail via M
 
 Note: its client is the VibeMail web UI, which is built separately (1).
 
+Note: the project is built alongside a course, whose finished backend is [JacintoDesign/vibemail-backend](https://github.com/JacintoDesign/vibemail-backend). It does for Gmail what this engine does for Outlook. The folder layout here follows it. Look there before you add a folder or a script, and give the reason wherever this project differs (D29 in 10.1).
+
 ## Stack
 
 Node 26, TypeScript strict mode, `@azure/msal-node`, `@microsoft/microsoft-graph-client`, the Supabase JS client, Jest with supertest, Vercel.
 
 Note: the owner first named Node 20 and then agreed to 26, because Vercel no longer accepts 20 and the Supabase and Graph clients need 22 or later (D13 in 10.1).
 
+Note: TypeScript 7 is the only TypeScript version (D30). `ts-jest` does not run on it, so `@swc/jest` compiles the tests. It does not check types, so a passing test can still contain a type error. The type check has to cover `tests/` as well.
+
 ## The two-session architecture
 
 - The **server logic session** works on the `main` branch and owns `src/` and `api/`.
-- The **schema session** works on the `schema` branch and owns `supabase/` and `types/`.
+- The **schema session** works on the `schema` branch and owns `supabase/` and the file `src/types/database.ts`.
 
-Note: the owner first named `migrations/` and then agreed to `supabase/`, with the migrations in `supabase/migrations/`, because the Supabase CLI reads them from no other folder (D26 in 10.1). The contract gives every file outside these four folders, such as `tests/`, `package.json` and `vercel.json`, to the server logic session. The schema session leaves them alone (7.1).
+Note: the owner first named `migrations/` and `types/`. The migrations are in `supabase/migrations/` instead, because the Supabase CLI reads them from no other folder (D26 in 10.1). The generated types are in `src/types/database.ts`, where the course has them, and that is the only file in `src/` that the schema session writes (D28). The contract gives every other file, such as `tests/`, `package.json` and `vercel.json`, to the server logic session. The schema session leaves them alone (7.1).
 
 ## Sequencing rule
 
@@ -58,17 +62,16 @@ Note: three more routes cannot carry a user's JWT and are authenticated in their
 
 The contract is about 1,700 lines long, so read the sections a task needs: 3 for any endpoint or call to Microsoft, 4 for the endpoint itself, 5 for anything that changes the stored mail, 6 for anything that touches the database, 7 and 8.1 to 8.4 before starting a build session, and 8.5 for the function files and `vercel.json`. Section 10 gives the reason for each choice.
 
-## State of the repository, 2026-12-15
+## State of the repository, 2026-12-17
 
 There is no source code yet. Commit `c543970` added dependencies and configuration. Most of what follows is settled by unit 1 (7.7). Remove a line from this section once it is.
 
 - The intended layout exists only as empty folders in the owner's working copy, because git does not track empty folders: `api/v1/auth/microsoft/`, `api/v1/messages/`, `api/webhook/` and `api/cron/`; `src/providers/graph/`, `src/sync/`, `src/send/`, `src/webhook/`, `src/cron/`, `src/db/`, `src/middleware/` and `src/types/`; `tests/unit/` and `tests/integration/`. There is also `src/providers/imap/`, although Graph is the only provider the contract builds (7.6).
 - `.env.example` and the table in 8.1 use the same names. The file still lacks `ALLOWED_EMAILS` and the three `TEST_SUPABASE_…` variables, and it lists one that the engine does not read: `GRAPH_WEBHOOK_CLIENT_STATE` is a single fixed value, while each subscription gets its own random one (5.4).
 - `.gitignore` covers `.env` but not `.env.local`, and its last line is a stray `EOF`. Widen it before anything writes secrets to that file.
-- `package.json` has no scripts, so `npm test` fails, and no `engines`. There is no Jest configuration and no linter. `@vercel/functions`, which provides `waitUntil`, is not installed.
-- Neither `ts-jest` 29.4.15 nor `ts-node` 10.9.2 runs on the installed TypeScript 7.0.2, so no TypeScript test can run. The error from `ts-jest` names a fix: install TypeScript 7 as `@typescript/native`, and alias `typescript` to `@typescript/typescript6`.
-- For the same reason `npm ci` works only where npm is set to `legacy-peer-deps`, as the owner's machine is. With npm's default settings it stops with `ERESOLVE`, so a build on Vercel can be expected to fail as well.
-- `tsconfig.json` sets `rootDir` to `./src`, so the type check fails on the first file in `api/` and on the first import from `types/` (TS6059). It also sets no `types` option, and TypeScript 7 then does not know `process` (TS2591).
+- `npm test` fails because there are no tests yet. There is no Jest configuration and no linter. `@vercel/functions`, which provides `waitUntil`, is not installed.
+- The `dev` script cannot run. There is no `src/index.ts`, and `ts-node` does not run on TypeScript 7. The course has the same line and does not use it either. Use `npx vercel dev`.
+- `typeRoots` in `tsconfig.json` is there because of a fault in Vercel's builder, which does not find the Node types without it (TS2688, [open at Vercel](https://github.com/vercel/vercel/issues/17846)). Keep it until that is fixed.
 - `vercel dev` and `vercel build` stop on the owner's machine with `EPERM: operation not permitted, symlink`, because Windows Developer Mode is off (8.2). Only the owner changes Windows settings. Until it is on, nothing in 8.5 has been tried under `vercel dev`.
 
 ## Commands
@@ -82,6 +85,7 @@ npx vercel dev                                     # run the engine locally
 ```
 
 - The contract fixes two script names. `npm test` needs no database and no network, which is what lets it pass before the schema is merged. `npm run test:db` runs the database tests on a Supabase instance kept for tests, which they may empty (7.2, 8.3).
+- `npm run db:push` and `npm run db:types` work on the hosted Supabase project that the working tree is linked to. Only the development project is ever linked, never production (8.2).
 - `vercel schedules invoke <name>` runs a schedule in production unless `--local` is given.
 - `vercel pull` and `vercel env pull` write secrets to disk. Run them only when the owner asks, and only into a git-ignored path (8.1, 8.5).
 
