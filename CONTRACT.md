@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.2, 2026-12-15. It brings version 1.1 in line with the rules the owner dictated that day: Vercel functions instead of one Express app, MSAL for the Microsoft tokens, the Supabase client for the database, a JWT instead of a session cookie, a cursor on every list, `/webhook/graph`, a cron endpoint, and new branches and folders for the two sessions (D13 to D20). The owner settled seven further points the same day (D21 to D27). What the engine does with the mail has not changed, apart from closing some gaps in section 5.
+Version 1.3, 2026-12-17. It adds four decisions of the owner to version 1.2: the generated database types live in `src/types/database.ts` (D28), the folder layout follows the course this project is built alongside (D29), TypeScript 7 is the only TypeScript version (D30), and Vercel runs no build script (D31). What the engine does has not changed.
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D27) are the owner's decisions.
+- (D1) to (D31) are the owner's decisions.
 
 ## Contents
 
@@ -38,7 +38,7 @@ The VibeMail Engine is a data liberation sync engine, and the backend for the Vi
 | Mirror | The copy of an account's messages held in the store (5.2). |
 | Catch-up | The repair routine that brings the mirror back in line with Outlook (5.10). |
 
-Stack: Node.js 26, TypeScript in strict mode, `@azure/msal-node`, `@microsoft/microsoft-graph-client`, `@supabase/supabase-js`, Jest with supertest, deployed to Vercel as functions. (D2, D13)
+Stack: Node.js 26, TypeScript 7 in strict mode, `@azure/msal-node`, `@microsoft/microsoft-graph-client`, `@supabase/supabase-js`, Jest with supertest, deployed to Vercel as functions. (D2, D13, D30)
 
 ## 2. Acceptance criteria
 
@@ -161,7 +161,7 @@ This is the check for AC-8. On the production Vercel deployment: **(A18)**
 
 ## 3. Conventions
 
-Each endpoint is a Vercel function: a file in `api/` that only builds its handler from `src/` and exports it (8.5). The logic is in `src/`, by subject: `providers/` (everything that talks to Microsoft), `sync/`, `send/`, `webhook/`, `cron/`, `db/` (the only code that uses the Supabase client), `middleware/` (what several handlers share: the JWT check, CORS, input validation, and turning errors into responses) and `types/`. (D2, D20)
+Each endpoint is a Vercel function: a file in `api/` that only builds its handler from `src/` and exports it (8.5). The logic is in `src/`, by subject: `providers/` (everything that talks to Microsoft), `sync/`, `send/`, `webhook/`, `cron/`, `db/` (the only code that uses the Supabase client), `middleware/` (what several handlers share: the JWT check, CORS, input validation, and turning errors into responses) and `types/` (the engine's own types and, from gate 2 on, the generated `database.ts`). The layout follows the course's project. (D2, D20, D28, D29)
 
 Naming, validation and typed errors follow the owner's `my-standards:api-endpoints`: handlers throw typed errors, and one shared wrapper turns them into responses. Section 3.6 lists every place this contract departs from those standards.
 
@@ -1289,7 +1289,7 @@ The owner has also decided the branches and the main folders of the two sessions
 |---|---|---|
 | Branch | `main` | `schema` |
 | Builds | All code: the functions, sign-in and the token layer, the provider (7.6), sync, send, the webhook, the daily run, and the stores in `src/db/`. | The database: the migrations that create the tables, rights and SQL functions of section 6, and the TypeScript types generated from them. |
-| Owns | `src/` and `api/`, and everything the owner has not assigned: `tests/`, `scripts/`, `public/`, `package.json`, `tsconfig.json`, `vercel.json`, `.env.example`, `.gitignore`, the Jest and linter configuration and the API documentation. | `supabase/`, with the migrations in `supabase/migrations/` (D26), and `types/`. Nothing else. It never writes to `src/db/`. |
+| Owns | `src/` (without `src/types/database.ts`), `api/`, and everything the owner has not assigned: `tests/`, `scripts/`, `public/`, `package.json`, `tsconfig.json`, `vercel.json`, `.env.example`, `.gitignore`, the Jest and linter configuration and the API documentation. | `supabase/`, with the migrations in `supabase/migrations/` (D26), and the file `src/types/database.ts` (D28). Nothing else. It never writes to `src/db/`. |
 | Tests | Writes all of them. Those in `tests/unit/` need no database and no network: Microsoft is faked at the HTTP boundary. Those in `tests/integration/` run against the Supabase instance kept for tests (8.3). | Writes none. It proves its migrations by applying them to an empty database and by the tests in `tests/integration/`. |
 
 The build starts from `main` as it is, with the documents and the project skeleton. The `schema` branch starts from the same commit.
@@ -1302,7 +1302,7 @@ The sessions work in one local repository, each in its own working tree, so each
 - Server code reaches the store only through store interfaces. The server session writes them from section 6 in unit 1 (7.7). Each has two versions, both in `src/db/`: one in memory and one on Supabase, written in the unit that first needs it.
 - One store test suite is written against the interfaces alone. `npm test` runs it on the in-memory stores, and `npm run test:db` runs it on the Supabase stores.
 - The handlers and the daily run are built by functions that take the stores as arguments. The files in `api/` pass in the Supabase stores, and the tests pass in the in-memory ones. Handlers that go on working after their response take `waitUntil` in the same way. Outside Vercel the real one does nothing, so the tests pass in one that lets them wait for the work.
-- The schema session writes the migrations, and generates `types/database.ts` from them with the Supabase CLI.
+- The schema session writes the migrations, and generates `src/types/database.ts` from them with the Supabase CLI (`npm run db:types`).
 - Neither is on `main` before gate 2. Until then `src/db/` uses row types of its own, written by hand from section 6. After gate 2 the server session puts the generated types in their place, in a commit that changes nothing but types. From then on the type check fails wherever the code and the schema disagree.
 - Until gate 2 the two sides meet in the databases: the development and the test database carry the draft migrations of the `schema` branch (8.2). That is how the server session can run `npm run test:db` and the unit checks from `main`.
 
@@ -1387,7 +1387,7 @@ The order binds the server session, and the order in which the checks are confir
 
 What each unit brings: **(A28)**
 
-- **Unit 1.** The provider interface (7.6), and with it the store interfaces (7.2). Before that, the toolchain: the type check, the linter and a first test run; `npm ci` works with npm's default settings, because Vercel installs the same way; `engines` in `package.json` says Node 26; `.gitignore` is as 7.4 says; and a first `vercel.json` switches off automatic deployments (8.5).
+- **Unit 1.** The provider interface (7.6), and with it the store interfaces (7.2). Before that, the toolchain: the type check, which covers `tests/` as well (D30), the linter and a first test run; `npm ci` works with npm's default settings, because Vercel installs the same way; `engines` in `package.json` says Node 26; `.gitignore` is as 7.4 says; and a first `vercel.json` switches off automatic deployments (8.5).
 - **Unit 2.** The JWT, sign-in and the token layer (3.2, 3.3), the login route (4.5), and the callback (4.1) without its steps 8 and 10. Also the rest of `vercel.json` except the schedule, the answer to unknown paths (8.5), and the refresh script described below.
 - **Unit 3.** The sync of folders and messages (5.1, 5.2, 5.5 to 5.7, 5.10, 5.12). "Read" covers the message list, one message, the folder list and mark-as-read (4.2, 4.4, 4.6, 4.7). The callback gains steps 8 and 10. Mailbox setup (5.3) and the catch-up (5.10) still lack their subscription steps.
 - **Unit 4.** The subscription (5.4), the webhook endpoint (4.8), the processing of notifications and lifecycle events (5.8, 5.9), the look for deliveries that were cut off (5.10), and repair at sign-in (5.11), with the request that step 7 of the callback makes for it. Mailbox setup and the catch-up gain their subscription steps, in the order 5.3 and 5.10 give.
@@ -1451,7 +1451,7 @@ Where the values come from:
 Each item says when it is first needed. The units are those of `build_sequence.md` (7.7), and the gates are those of 7.3.
 
 - **A Microsoft Entra app registration** whose supported account types include personal Microsoft accounts, with a Web platform, a client secret, and a redirect URI equal to `MICROSOFT_REDIRECT_URI`. Microsoft requires an exact match. Use one registration for local development (`http://localhost:<port>`) and another for production. Graph allows only one subscription with the same change types and resource, so two environments that share a registration and a mailbox would take the subscription from each other. The development registration is needed before the check of unit 2, and the production one before gate 3.
-- **A database for each environment** (8.3). The development and test databases are needed in unit 2. They carry the `schema` branch's draft migrations, which are applied before that unit's check and again whenever they change. Neither holds anything that must be kept, so both can be emptied and rebuilt. Migrations are applied with the Supabase CLI. It reaches a hosted project through a sign-in of its own, which the owner does with `supabase login`, and uses none of the variables in 8.1. The production database, with the merged migrations, is needed before gate 3.
+- **A database for each environment** (8.3). The development and test databases are needed in unit 2. They carry the `schema` branch's draft migrations, which are applied before that unit's check and again whenever they change. Neither holds anything that must be kept, so both can be emptied and rebuilt. Migrations are applied with the Supabase CLI. It reaches a hosted project through a sign-in of its own, which the owner does with `supabase login`, and uses none of the variables in 8.1. `npm run db:push` changes the hosted project that the working tree is linked to, so only the development project is ever linked. Any other database is named with `--remote=<ref>`, and production also needs the owner's approval (8.4). The production database, with the merged migrations, is needed before gate 3.
 - **A Vercel project** with the variables above. Browsers and Microsoft must be able to reach the production deployment without signing in to Vercel. The project is needed from the stub check on (8.5), and every folder that `vercel dev` runs in is linked to it. Its Development variables hold the development values and are needed before the check of unit 2, `CRON_SECRET` already for the stub check. `vercel dev` downloads them by itself. Its Production variables are needed before gate 3.
 - **Symbolic links on the owner's Windows machine**, needed from the stub check on (8.5). `vercel dev` and `vercel build` create them when they install Vercel's builders. Windows refuses that unless Developer Mode is on or the terminal runs as administrator, and both commands then stop with `EPERM: operation not permitted, symlink`.
 - **A public HTTPS tunnel** to the local server, running for every check from unit 4 on and for the local live check. Microsoft only delivers notifications to a public HTTPS URL. Use a tunnel whose address stays the same. If the address changes, update `GRAPH_WEBHOOK_URL`, empty the development database and sign in again, because the stored subscription still points at the old address and the engine keeps it until it expires (5.4).
@@ -1511,6 +1511,7 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "buildCommand": "",
   "outputDirectory": "public",
   "git": { "deploymentEnabled": false },
   "rewrites": [
@@ -1528,13 +1529,14 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 - **Tests.** A small helper in `tests/` puts the handlers behind a local HTTP server with the paths above, so that supertest can call them.
 - **Fixed file names.** No file name contains a parameter, such as `[id].ts`. Vercel matches such files only after the rewrites, so the last rewrite would answer their requests with a `404`. The function for one message takes the id from the path of the request.
 - **`public/`** holds a single `robots.txt` that keeps search engines out. If the folder did not exist, Vercel would serve the root of the repository, and with it the source code and these documents.
+- **No build script.** Vercel compiles the files in `api/` itself. Without the empty `buildCommand` it would also run the `build` script in `package.json`, whose output nothing uses. (D31)
 - **Deployments.** A push deploys nothing, not even a push to `main`. Once the owner has approved it (8.4), a production deployment is made with `vercel deploy --prod`. **(A17)**
 - **The schedule** runs at 03:00 UTC. It calls the path with `POST` and sends `CRON_SECRET` by itself. Its name stays `maintenance`, because renaming it resets its history.
 - The functions behind the first two rewrites also answer at their own paths, `/api/webhook/graph` and `/api/v1/messages/item`. That does no harm, because the same checks apply there.
 
 **The stub check.** Vercel's CLI does not run on the owner's machine yet (8.2), so part of this section rests on the documentation alone. The server session's first task in unit 2 is therefore a throwaway stub: the `vercel.json` above, with function files that only report what they receive. It is not committed. It has to show that:
 
-1. `vercel build` succeeds with the project's TypeScript version and turns every file in `api/` into a function;
+1. `vercel build` succeeds with TypeScript 7, runs no build script, and turns every file in `api/` into a function;
 2. under `vercel dev`, each path in the table reaches its function, and after a rewrite the function still sees the path and the query string that the caller sent;
 3. the body of a `POST` reaches the handler unchanged;
 4. an unknown path reaches `api/not-found.ts`, and `/package.json` is not served;
@@ -1596,7 +1598,7 @@ None of these is built, and none is needed for the acceptance criteria.
 | D17 | Every list endpoint is paginated with a cursor. (3.1) |
 | D18 | Client endpoints are under `/api/v1`. Graph's webhook is at `/webhook/graph`. (4.8) |
 | D19 | Subscriptions are renewed from a cron endpoint. (4.9, 5.13) |
-| D20 | The server session works on `main` and owns `src/` and `api/`. The schema session works on `schema`, owns the migrations and `types/`, and never writes to `src/db/`. It is not merged before `npm test` passes. (7) |
+| D20 | The server session works on `main` and owns `src/` and `api/`. The schema session works on `schema`, owns the migrations and the generated types, and never writes to `src/db/`. It is not merged before `npm test` passes. (7) |
 | D21 | After sign-in, the callback hands the JWT to the UI in the fragment of the address, `FRONTEND_URL#token=<jwt>`. That needs no extra endpoint and no extra table, and a browser never sends a fragment to a server. The cost is that the JWT stands in the address bar for a moment, until the UI removes it. (4.1) |
 | D22 | A JWT is valid for 24 hours. A script in the UI's page could read it, and a stolen one cannot be revoked by itself, so it should not live long. Signing in again takes little effort while the browser is still signed in to Microsoft. (3.2) |
 | D23 | The cursor parameter is called `cursor`. The field in `meta` is `nextCursor`, which is `null` on the last page. (3.1, 4.2, 4.7) |
@@ -1604,8 +1606,12 @@ None of these is built, and none is needed for the acceptance criteria.
 | D25 | Microsoft's lifecycle events also arrive at `/webhook/graph`. The owner's rules name one webhook endpoint, Microsoft allows the same address for both, and every item says which kind it is. (4.8, 5.4) |
 | D26 | The migrations live in `supabase/migrations/`, and the schema session owns the folder `supabase/` in place of `migrations/`, which the owner's rules first named. The Supabase CLI reads migrations from no other folder. (7.1) |
 | D27 | Before the engine answers a webhook delivery, it notes it in a small table, `webhook_deliveries`. If the work is then cut off, the next event finds the note and runs a catch-up. Nothing else would show that mail is missing, because Microsoft does not send an accepted delivery again and the engine never polls. The cost is a fifth table, and one read and two short writes for each delivery. (4.8, 5.10, 6.6) |
+| D28 | The generated database types live in `src/types/database.ts`, where the course's project has them, in place of a folder `types/` at the top level, which the owner's rules first named. It is the only file in `src/` that the schema session writes. (7.1, 7.2) |
+| D29 | The folder layout follows the course this project is built alongside, [JacintoDesign/vibemail-backend](https://github.com/JacintoDesign/vibemail-backend), which does for Gmail what this engine does for Outlook. Where it differs, this contract gives the reason: the migrations are in `supabase/migrations/` (D26), no file in `api/` has a parameter in its name (A31), and `scripts/` holds the refresh script for the check of unit 2 (7.7). (3) |
+| D30 | TypeScript 7 is the only TypeScript version. `ts-jest` does not run on it, so `@swc/jest` compiles the tests. It does not check types, so the type check covers `tests/` as well, through a `tsconfig.test.json` like the one in the course's project. (7.7) |
+| D31 | Vercel runs no build script. `buildCommand` is empty in `vercel.json`, as in the course's project, and the `build` script in `package.json` is for local use. (8.5) |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1645,7 +1651,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 
 ### 10.3 Facts this contract relies on
 
-Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself.
+Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself. The facts about TypeScript 7, the Supabase CLI's `--remote` and Vercel's `build` script were checked on 2026-12-17.
 
 **Microsoft Graph**
 
@@ -1671,7 +1677,7 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - A request returns at most 1,000 rows by default. The JS client has no transactions across calls, and SQL functions are called with `rpc()`.
 - In PostgreSQL, an `update` waits for a row that another transaction has read with `for share`, and the reverse. After the wait, the condition is checked again on the new version of the row.
 - A function in `public` can be executed by every role unless that right is taken away. A table needs an explicit grant before `service_role` can use it.
-- The Supabase CLI reads migrations only from `supabase/migrations/`. It reaches a hosted project with the access token from `supabase login`.
+- The Supabase CLI reads migrations only from `supabase/migrations/`. It reaches a hosted project with the access token from `supabase login`. Version 3 works on the local database unless `--remote` is given, and `--remote` without a value means the linked project.
 
 **Vercel**
 
@@ -1683,6 +1689,13 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - `waitUntil` keeps work alive after the response, up to the function's time limit, which is 300 seconds by default. Outside Vercel it does nothing.
 - `git.deploymentEnabled: false` in `vercel.json` stops a push from creating deployments.
 - `vercel dev` downloads the linked project's Development variables by itself. `vercel pull` stores project settings and variables under `.vercel/` for `vercel build`.
+- The `build` script in `package.json` runs in a deployment unless `buildCommand` in `vercel.json` overrides it.
+
+**TypeScript 7**
+
+- It loads no type packages unless `types` in `tsconfig.json` names them. Without `"types": ["node"]`, `process` and `Response` are unknown.
+- `ts-jest` 29.4.15 stops on it, because the package no longer contains the JavaScript interface of the compiler.
+- Vercel's builder uses the project's own TypeScript 7, but with a configuration file in a temporary folder. `"types": ["node"]` then fails with TS2688 unless `typeRoots` is set as well. The fault is [open at Vercel](https://github.com/vercel/vercel/issues/17846).
 
 **Not confirmed**
 
