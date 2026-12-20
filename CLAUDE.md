@@ -62,14 +62,14 @@ Note: three more routes cannot carry a user's JWT and are authenticated in their
 
 The contract is about 1,700 lines long, so read the sections a task needs: 3 for any endpoint or call to Microsoft, 4 for the endpoint itself, 5 for anything that changes the stored mail, 6 for anything that touches the database, 7 and 8.1 to 8.4 before starting a build session, and 8.5 for the function files and `vercel.json`. Section 10 gives the reason for each choice.
 
-## State of the repository, 2026-12-17
+## State of the repository, 2026-12-20
 
-There is no source code yet. Commit `c543970` added dependencies and configuration. Most of what follows is settled by unit 1 (7.7). Remove a line from this section once it is.
+The only source code is the provider interface of unit 1: the types in `src/types/` and their test in `tests/unit/`. Commit `c543970` added dependencies and configuration. Most of what follows is settled by unit 1 (7.7). Remove a line from this section once it is.
 
-- The intended layout exists only as empty folders in the owner's working copy, because git does not track empty folders: `api/v1/auth/microsoft/`, `api/v1/messages/`, `api/webhook/` and `api/cron/`; `src/providers/graph/`, `src/sync/`, `src/send/`, `src/webhook/`, `src/cron/`, `src/db/`, `src/middleware/` and `src/types/`; `tests/unit/` and `tests/integration/`. There is also `src/providers/imap/`, although Graph is the only provider the contract builds (7.6).
+- The rest of the intended layout exists only as empty folders in the owner's working copy, because git does not track empty folders: `api/v1/auth/microsoft/`, `api/v1/messages/`, `api/webhook/` and `api/cron/`; `src/providers/graph/`, `src/sync/`, `src/send/`, `src/webhook/`, `src/cron/`, `src/db/` and `src/middleware/`; and `tests/integration/`. There is also `src/providers/imap/`, although Graph is the only provider the contract builds (7.6).
 - `.env.example` and the table in 8.1 use the same names. The file still lacks `ALLOWED_EMAILS` and the three `TEST_SUPABASE_…` variables, and it lists one that the engine does not read: `GRAPH_WEBHOOK_CLIENT_STATE` is a single fixed value, while each subscription gets its own random one (5.4).
 - `.gitignore` covers `.env` but not `.env.local`, and its last line is a stray `EOF`. Widen it before anything writes secrets to that file.
-- `npm test` fails because there are no tests yet. There is no Jest configuration and no linter. `@vercel/functions`, which provides `waitUntil`, is not installed.
+- There is no linter. `@vercel/functions`, which provides `waitUntil`, is not installed.
 - The `dev` script cannot run. There is no `src/index.ts`, and `ts-node` does not run on TypeScript 7. The course has the same line and does not use it either. Use `npx vercel dev`.
 - `typeRoots` in `tsconfig.json` is there because of a fault in Vercel's builder, which does not find the Node types without it (TS2688, [open at Vercel](https://github.com/vercel/vercel/issues/17846)). Keep it until that is fixed.
 - `vercel dev` and `vercel build` stop on the owner's machine with `EPERM: operation not permitted, symlink`, because Windows Developer Mode is off (8.2). Only the owner changes Windows settings. Until it is on, nothing in 8.5 has been tried under `vercel dev`.
@@ -78,6 +78,7 @@ There is no source code yet. Commit `c543970` added dependencies and configurati
 
 ```bash
 npx tsc --noEmit                                   # type check
+npx tsc --noEmit -p tsconfig.test.json             # type check that covers tests/ too
 npx jest                                           # tests
 npx jest path/to/file.test.ts                      # one file
 npx jest path/to/file.test.ts -t "name of a test"  # one test
@@ -93,7 +94,7 @@ npx vercel dev                                     # run the engine locally
 
 Each endpoint is a Vercel function in `api/`, and the logic behind it is in `src/`. The files, their paths and `vercel.json` are in 8.5. A handler takes a web-standard `Request` and returns a `Response`. Two boundaries matter:
 
-- **The provider**, in `src/providers/`, is the only code that sends requests to Microsoft. The token layer is part of it: MSAL, with its cache encrypted in the database (3.3). It covers the fourteen operations in 7.6, takes and returns the engine's own shapes, and keeps Graph's JSON and status codes to itself. Tests fake Microsoft below it, at the HTTP boundary, so the Graph implementation is tested too. Only webhook payloads are read outside it.
+- **The provider**, in `src/providers/`, is the only code that sends requests to Microsoft. The token layer is part of it: MSAL, with its cache encrypted in the database (3.3). It covers the fourteen operations in 7.6, takes and returns the engine's own shapes, and keeps Graph's JSON and status codes to itself. Tests fake Microsoft below it, at the HTTP boundary, so the Graph implementation is tested too. Only webhook payloads are read outside it. Its interface is `src/types/provider.ts`: `EmailProvider` for sign-in, and `Mailbox` for one account's mail during one unit of work.
 - **The database code**, in `src/db/`, is the only code that uses the Supabase client. It sits behind interfaces with in-memory versions for the tests (7.2). Until the schema is merged, the two sessions meet only in section 6 and in the development and test databases, which carry the draft migrations.
 
 How mail moves:
