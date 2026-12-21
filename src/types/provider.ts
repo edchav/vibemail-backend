@@ -107,10 +107,14 @@ export type FolderChange =
   | {
       id: string;
       removed: false;
-      /** As the provider gives it. For a top-level folder, Graph gives the id of the root. */
+      /**
+       * Each of the three is null when the provider did not report it. A provider may describe a
+       * folder that has changed by what changed alone, so what is missing has stayed as it was.
+       * For a top-level folder, Graph gives the id of the root as the parent.
+       */
       parentFolderId: string | null;
-      displayName: string;
-      isHidden: boolean;
+      displayName: string | null;
+      isHidden: boolean | null;
     };
 
 /** `cursor: null` lists every folder. Otherwise it is the stored cursor, or a `nextCursor`. */
