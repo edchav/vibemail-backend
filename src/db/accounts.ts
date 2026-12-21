@@ -1,0 +1,92 @@
+/**
+ * The account store: the part of the `accounts` table that sign-in and the token layer use
+ * (CONTRACT.md 6.5). Server code reaches the table only through this interface (7.2). The
+ * in-memory version is in `accounts.memory.ts`. The version on Supabase comes with the
+ * `accounts` table, and has to pass the same tests (`tests/helpers/account-store-suite.ts`).
+ *
+ * Every time is ISO 8601 in UTC and ends in `Z` (6.7).
+ */
+
+export type AccountStatus = 'active' | 'reauth_required';
+
+/** One row of `accounts`. Written by hand until the generated types arrive (7.2). */
+export interface AccountRow {
+  id: string;
+  microsoft_user_id: string;
+  email: string;
+  display_name: string | null;
+  status: AccountStatus;
+  token_cache_ciphertext: string | null;
+  granted_scopes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** What a completed sign-in stores (4.1, step 7). */
+export interface SignIn {
+  /**
+   * The engine chooses the id, because the sealed tokens are bound to it (3.3). The tokens in
+   * `tokenCacheCiphertext` must have been sealed for this id.
+   */
+  accountId: string;
+  /** The `oid` claim. One Microsoft user has one account. */
+  microsoftUserId: string;
+  /** Lower-cased by the caller. */
+  email: string;
+  displayName: string | null;
+  tokenCacheCiphertext: string;
+  /** As Microsoft returned them, separated by spaces (3.3). */
+  grantedScopes: string;
+}
+
+export type SaveSignInResult =
+  | { status: 'saved'; updatedAt: string }
+  /**
+   * The Microsoft user already has an account under another id. Nothing was stored. The caller
+   * seals the tokens again for `accountId` and saves once more.
+   */
+  | { status: 'other-account-id'; accountId: string };
+
+/** What the token layer reads at the start of a unit of work (3.3). */
+export interface AccountTokens {
+  status: AccountStatus;
+  tokenCacheCiphertext: string | null;
+  grantedScopes: string;
+  updatedAt: string;
+}
+
+/** What the token layer stores after MSAL has changed its cache (3.3). */
+export interface SealedTokens {
+  tokenCacheCiphertext: string;
+  grantedScopes: string;
+}
+
+export interface AccountStore {
+  /**
+   * Creates the account, or updates the one with this id: email, name, tokens and scopes, and
+   * the status `active`. Rejects when the id belongs to another Microsoft user.
+   */
+  saveSignIn(signIn: SignIn): Promise<SaveSignInResult>;
+
+  /** Null when there is no such account. */
+  getTokens(accountId: string): Promise<AccountTokens | null>;
+
+  /**
+   * Stores the tokens and the scopes, and leaves the status as it is. Returns the row's new
+   * `updatedAt`, or null when there is no such account.
+   */
+  updateAccountTokens(accountId: string, tokens: SealedTokens): Promise<string | null>;
+
+  /**
+   * Sets the status `reauth_required` and clears the tokens, but only while the row's
+   * `updatedAt` is still `seenUpdatedAt`: a refresh that failed must not undo a sign-in that
+   * came after it (3.3). Returns whether the row was changed.
+   */
+  markReauthRequired(accountId: string, seenUpdatedAt: string): Promise<boolean>;
+}
+
+/** The part of the account store that the token layer works with (3.3, 7.6). */
+export type TokenStore = Pick<
+  AccountStore,
+  'getTokens' | 'updateAccountTokens' | 'markReauthRequired'
+>;
