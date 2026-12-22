@@ -12,6 +12,7 @@ import { GRAPH_ERROR_TEXT, ROOT_FOLDER_ID, graphError } from '../helpers/fake-gr
 import { refusal } from '../helpers/fake-microsoft';
 import { createGraphWorld } from '../helpers/graph-world';
 import type { GraphWorld } from '../helpers/graph-world';
+import { throughTheWaits } from '../helpers/sync-world';
 
 // Microsoft is faked at the HTTP boundary (CONTRACT.md 2.2): the engine's own code, the real MSAL
 // and the real Graph client run, and only `fetch` is replaced. No test here uses a network.
@@ -61,22 +62,11 @@ const tick = (): Promise<void> =>
     setImmediate(resolve);
   });
 
-/** Under fake timers: lets the time pass until the work has ended, whatever it waits for. */
-async function throughTheWaits<T>(work: Promise<T>): Promise<T> {
-  let over = false;
-  const end = (): void => {
-    over = true;
-  };
-  work.then(end, end);
-  while (!over) {
-    await jest.advanceTimersByTimeAsync(1_000);
-  }
-  return work;
-}
 
 type Call = (mailbox: GraphMailbox) => Promise<unknown>;
 
-// One call of each of the five methods.
+// One call of each of the five methods that read. The four that keep the subscription have
+// their tests in graph-watches.test.ts.
 const CALLS: Array<[string, Call]> = [
   ['findWellKnownFolder', (mailbox) => mailbox.findWellKnownFolder('inbox')],
   ['listFolderChanges', (mailbox) => mailbox.listFolderChanges({ cursor: null })],
@@ -1333,6 +1323,8 @@ describe('background work (3.4)', () => {
 
   test.each<[string, (world: GraphWorld) => void, ProviderErrorCode]>([
     ['429', (world) => world.graph.answerNext(429, graphError('ApplicationThrottled')), 'RATE_LIMITED'],
+    // The wait that Graph names is obeyed up to the third try, and no further.
+    ['a 429 that names a wait', (world) => world.graph.answerNext(429, graphError('ApplicationThrottled'), { 'retry-after': '30' }), 'RATE_LIMITED'],
     ['503', (world) => world.graph.answerNext(503, graphError('ServiceUnavailable')), 'PROVIDER_UNAVAILABLE'],
     ['a network error', (world) => world.graph.failNext(new TypeError('fetch failed')), 'PROVIDER_UNAVAILABLE'],
     ['a timeout', (world) => world.graph.hangNext(), 'PROVIDER_TIMEOUT'],
@@ -1735,10 +1727,18 @@ type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<Proof extends true> = Proof;
 
-export type TheMailboxHasTheFiveMethodsThatRead = Assert<
+export type TheMailboxReadsAndKeepsTheSubscription = Assert<
   Equal<
     keyof GraphMailbox,
-    'findWellKnownFolder' | 'listFolderChanges' | 'listMessages' | 'listMessageChanges' | 'getMessage'
+    | 'findWellKnownFolder'
+    | 'listFolderChanges'
+    | 'listMessages'
+    | 'listMessageChanges'
+    | 'getMessage'
+    | 'createWatch'
+    | 'renewWatch'
+    | 'listWatches'
+    | 'stopWatch'
   >
 >;
 export type EveryMethodIsTheProviderInterfaces = [
@@ -1747,10 +1747,19 @@ export type EveryMethodIsTheProviderInterfaces = [
   Assert<Equal<GraphMailbox['listMessages'], Mailbox['listMessages']>>,
   Assert<Equal<GraphMailbox['listMessageChanges'], Mailbox['listMessageChanges']>>,
   Assert<Equal<GraphMailbox['getMessage'], Mailbox['getMessage']>>,
+  Assert<Equal<GraphMailbox['createWatch'], Mailbox['createWatch']>>,
+  Assert<Equal<GraphMailbox['renewWatch'], Mailbox['renewWatch']>>,
+  Assert<Equal<GraphMailbox['listWatches'], Mailbox['listWatches']>>,
+  Assert<Equal<GraphMailbox['stopWatch'], Mailbox['stopWatch']>>,
 ];
-export type OptionsAreTokensFetchAndMode = Assert<
+export type OptionsAreTokensFetchModeAndTheWebhooksAddress = Assert<
   Equal<
     GraphMailboxOptions,
-    { tokens: TokenLayer; fetch: typeof fetch; mode: 'interactive' | 'background' }
+    {
+      tokens: TokenLayer;
+      fetch: typeof fetch;
+      mode: 'interactive' | 'background';
+      webhookUrl: string;
+    }
   >
 >;

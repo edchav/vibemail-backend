@@ -20,6 +20,9 @@ import type { FakeMicrosoft } from './fake-microsoft';
 const CLIENT_ID = '11111111-2222-4333-8444-555555555555';
 const CLIENT_SECRET = 'client-secret-of-the-test-app';
 
+/** Where the engine of the tests has its webhook (`GRAPH_WEBHOOK_URL`, 8.1). */
+export const WEBHOOK_URL = 'https://engine.example.com/webhook/graph';
+
 export interface GraphWorld {
   microsoft: FakeMicrosoft;
   graph: FakeGraph;
@@ -81,6 +84,11 @@ export async function createGraphWorld(): Promise<GraphWorld> {
     auth,
     accountId,
     mailbox: (mode) =>
-      createGraphMailbox({ tokens: auth.tokens(accountId), fetch: graph.fetch, mode }),
+      createGraphMailbox({
+        tokens: auth.tokens(accountId),
+        fetch: graph.fetch,
+        mode,
+        webhookUrl: WEBHOOK_URL,
+      }),
   };
 }

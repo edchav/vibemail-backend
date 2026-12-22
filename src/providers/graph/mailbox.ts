@@ -1,8 +1,8 @@
 /**
  * One account's mailbox at Microsoft Graph (CONTRACT.md 3.4, 7.6): so far, the five methods that
- * read. Graph is called from this file and from nowhere else, and always with a token from the
- * token layer. Graph's JSON and status codes end here: what leaves is the engine's own shapes,
- * or a ProviderError.
+ * read and the four that keep the subscription (5.4). Graph is called from this file and from
+ * nowhere else, and always with a token from the token layer. Graph's JSON and status codes end
+ * here: what leaves is the engine's own shapes, or a ProviderError.
  */
 import { Client, ResponseType } from '@microsoft/microsoft-graph-client';
 
@@ -12,14 +12,33 @@ import type {
   Mailbox,
   MailboxOptions,
   ProviderErrorInfo,
+  Watch,
 } from '../../types/provider';
 import type { TokenLayer } from './auth';
-import { folderChangeFrom, idOf, isRecord, messageChangeFrom, messageFrom } from './normalize';
+import {
+  folderChangeFrom,
+  idOf,
+  isRecord,
+  messageChangeFrom,
+  messageFrom,
+  watchFrom,
+} from './normalize';
 
-/** The part of `Mailbox` that is built so far: the five methods that read. */
+/**
+ * The part of `Mailbox` that is built so far: the five methods that read, and the four that
+ * keep the subscription.
+ */
 export type GraphMailbox = Pick<
   Mailbox,
-  'findWellKnownFolder' | 'listFolderChanges' | 'listMessages' | 'listMessageChanges' | 'getMessage'
+  | 'findWellKnownFolder'
+  | 'listFolderChanges'
+  | 'listMessages'
+  | 'listMessageChanges'
+  | 'getMessage'
+  | 'createWatch'
+  | 'renewWatch'
+  | 'listWatches'
+  | 'stopWatch'
 >;
 
 export interface GraphMailboxOptions {
@@ -28,6 +47,11 @@ export interface GraphMailboxOptions {
   /** What sends the requests to Graph. The tests pass a fake (2.2). */
   fetch: typeof fetch;
   mode: MailboxOptions['mode'];
+  /**
+   * The full public address of the engine's webhook (`GRAPH_WEBHOOK_URL`, 8.1). Graph sends
+   * the notifications of a subscription there, and its lifecycle events as well (5.4).
+   */
+  webhookUrl: string;
 }
 
 /** A cursor is a link of Graph. A token is never sent to another address. */
@@ -69,6 +93,9 @@ const WITH_HTML_BODIES = `${IMMUTABLE_IDS}, outlook.body-content-type="html"`;
 // The page size of a change listing is the builders' choice (7.5).
 const IN_PAGES_OF_50 = `${IMMUTABLE_IDS}, odata.maxpagesize=50`;
 
+// A subscription is asked for 6 days at a time. Graph allows 7 for messages (5.4).
+const WATCH_LIFETIME_MS = 6 * 24 * 60 * 60 * 1000;
+
 const REQUEST_TIMEOUT_MS = 10_000;
 const REQUESTS_IN_FLIGHT = 4;
 const BACKGROUND_TRIES = 3;
@@ -95,6 +122,9 @@ interface Answer {
 }
 
 type Query = Record<string, string | number>;
+
+/** What a request changes at Graph. A request without one is a GET. */
+type Change = { method: 'POST' | 'PATCH'; body: Record<string, unknown> } | { method: 'DELETE' };
 
 const isGraphLink = (value: unknown): value is string =>
   typeof value === 'string' && value.startsWith(GRAPH);
@@ -180,6 +210,8 @@ function waitOf(retryAfter: string | null): number | null {
   return Number.isNaN(until) ? null : Math.max(0, until - Date.now());
 }
 
+const sixDaysFromNow = (): string => new Date(Date.now() + WATCH_LIFETIME_MS).toISOString();
+
 const sleep = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => {
     setTimeout(resolve, milliseconds);
@@ -258,7 +290,13 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
   });
 
   /** Sends one request and reads its answer, all within 10 seconds (3.4). */
-  const send = (url: string, query: Query | null, prefer: string, token: string): Promise<Answer> =>
+  const send = (
+    url: string,
+    query: Query | null,
+    prefer: string | null,
+    token: string,
+    change?: Change,
+  ): Promise<Answer> =>
     inTurn(async () => {
       const controller = new AbortController();
       let timedOut = false;
@@ -268,15 +306,28 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
       }, REQUEST_TIMEOUT_MS);
       const sentAt = new Date().toISOString();
       try {
+        const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+        if (prefer !== null) {
+          headers.Prefer = prefer;
+        }
         const request = client
           .api(url)
-          .headers({ Authorization: `Bearer ${token}`, Prefer: prefer })
+          .headers(headers)
           .option('signal', controller.signal)
           .responseType(ResponseType.RAW);
         if (query !== null) {
           request.query(query);
         }
-        const response: unknown = await request.get();
+        let response: unknown;
+        if (change === undefined) {
+          response = await request.get();
+        } else if (change.method === 'DELETE') {
+          response = await request.delete();
+        } else if (change.method === 'POST') {
+          response = await request.post(change.body);
+        } else {
+          response = await request.patch(change.body);
+        }
         if (!(response instanceof Response)) {
           throw new Error('The Graph client returned no response.');
         }
@@ -310,7 +361,12 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
    * One call to Graph under the rules of 3.3 and 3.4. A token that Graph refuses is renewed
    * once, and the request repeated once. Background work tries a call up to 3 times.
    */
-  const call = async (url: string, query: Query | null, prefer: string): Promise<Answer> => {
+  const call = async (
+    url: string,
+    query: Query | null,
+    prefer: string | null,
+    change?: Change,
+  ): Promise<Answer> => {
     let refused = false;
     let renew = false;
 
@@ -319,7 +375,7 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
         // A failed renewal leaves `renew` set, so the next try does not use the refused token.
         const token = await tokens.accessToken({ forceRefresh: renew });
         renew = false;
-        const answer = await send(url, query, prefer, token);
+        const answer = await send(url, query, prefer, token, change);
         if (answer.status !== 401) {
           return answer;
         }
@@ -472,6 +528,89 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
         throw unusable(answer);
       }
       return { status: 'found', message };
+    },
+
+    async createWatch({ secret }) {
+      // With immutable ids, so that a notification names a message by the id the mirror has.
+      const answer = await call('/subscriptions', null, IMMUTABLE_IDS, {
+        method: 'POST',
+        body: {
+          changeType: 'created,updated,deleted',
+          notificationUrl: options.webhookUrl,
+          lifecycleNotificationUrl: options.webhookUrl,
+          resource: 'me/messages',
+          expirationDateTime: sixDaysFromNow(),
+          clientState: secret,
+        },
+      });
+      if (answer.status === 409) {
+        return { status: 'already-exists' };
+      }
+      if (answer.status !== 201) {
+        throw failureOf(answer);
+      }
+      const watch = watchFrom(answer.body);
+      if (watch === null) {
+        throw unusable(answer);
+      }
+      return { status: 'created', watch };
+    },
+
+    async renewWatch(watchId) {
+      const answer = await call(`/subscriptions/${encodeURIComponent(watchId)}`, null, null, {
+        method: 'PATCH',
+        body: { expirationDateTime: sixDaysFromNow() },
+      });
+      if (isGone(answer)) {
+        return { status: 'gone' };
+      }
+      if (answer.status !== 200) {
+        throw failureOf(answer);
+      }
+      const watch = watchFrom(answer.body);
+      if (watch === null) {
+        throw unusable(answer);
+      }
+      return { status: 'renewed', watch };
+    },
+
+    async listWatches() {
+      const watches: Watch[] = [];
+      let url = '/subscriptions';
+      for (;;) {
+        const answer = await call(url, null, null);
+        if (answer.status !== 200) {
+          throw failureOf(answer);
+        }
+        const { body } = answer;
+        if (!isRecord(body) || !Array.isArray(body.value)) {
+          throw unusable(answer);
+        }
+        for (const entry of body.value) {
+          const watch = watchFrom(entry);
+          if (watch === null) {
+            throw unusable(answer);
+          }
+          watches.push(watch);
+        }
+        const next = body['@odata.nextLink'];
+        if (next === undefined) {
+          return watches;
+        }
+        if (!isGraphLink(next)) {
+          throw unusable(answer);
+        }
+        url = next;
+      }
+    },
+
+    async stopWatch(watchId) {
+      const answer = await call(`/subscriptions/${encodeURIComponent(watchId)}`, null, null, {
+        method: 'DELETE',
+      });
+      if (answer.status !== 204 && !isGone(answer)) {
+        throw failureOf(answer);
+      }
     },
   };
 }

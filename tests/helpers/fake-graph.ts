@@ -9,11 +9,19 @@
  * - an answer holds the properties that `$select` names, and no others;
  * - a listing of changes is cut into pages, and its last page brings the link for the next round;
  * - a listing of changes names a message once for every change, so it can name one twice;
- * - after the first listing, changes are reported whatever the filter of that listing was.
+ * - after the first listing, changes are reported whatever the filter of that listing was;
+ * - a subscription is created only after the webhook's address has passed the validation
+ *   handshake, once for each of the two properties that hold it (4.8, 5.4);
+ * - a second subscription for the same change types and resource is refused with 409 (5.4);
+ * - a subscription that has run out no longer exists;
+ * - a notification names the message by the form of id its subscription was created with (3.4).
  *
  * Where it is stricter than Graph, to make a missing header show: a body comes as HTML only
  * when the request asks for HTML.
  */
+import { randomUUID } from 'node:crypto';
+
+import { PERSONAL_TENANT_ID } from './fake-microsoft';
 import type { FakeMicrosoft } from './fake-microsoft';
 
 export const GRAPH_ORIGIN = 'https://graph.microsoft.com';
@@ -50,6 +58,22 @@ export interface GraphRequest {
   query: Record<string, string>;
   /** Names in lower case. */
   headers: Record<string, string>;
+  /** The body, read as JSON. `undefined` when the request has none. */
+  body: unknown;
+}
+
+/** A subscription as Graph holds it (5.4). */
+export interface FakeSubscription {
+  id: string;
+  changeType: string;
+  resource: string;
+  notificationUrl: string;
+  lifecycleNotificationUrl: string | null;
+  /** What the engine sent. Graph repeats it in every notification, and in no listing. */
+  clientState: string | null;
+  expirationDateTime: string;
+  /** Whether the request that created it asked for immutable ids (3.4). */
+  immutableIds: boolean;
 }
 
 export interface FakeFolder {
@@ -102,6 +126,30 @@ export interface FakeGraph {
   removeMessage(id: string): void;
   /** The message as Graph holds it now. */
   message(id: string): Json;
+
+  // --- Graph and the webhook -------------------------------------------------------------------
+
+  /**
+   * The engine's webhook, when the test has one. Graph then checks the address with the
+   * validation handshake before it creates a subscription (4.8). With `null`, Graph takes
+   * the address as checked.
+   */
+  webhook: ((request: Request) => Promise<Response>) | null;
+  /** Every address Graph has sent a validation handshake to, in order. */
+  handshakes: string[];
+  /** The subscriptions Graph holds now. */
+  subscriptions(): FakeSubscription[];
+  /** A subscription that an earlier run of the app left behind. Returns its id. */
+  addSubscription(subscription?: Partial<Omit<FakeSubscription, 'id'>>): string;
+  /** Graph removes the subscription by itself. */
+  removeSubscription(id: string): void;
+  /**
+   * An item of a change notification as Graph sends it (4.8). Without an id of a subscription
+   * it is for the only one that Graph holds.
+   */
+  notification(messageId: string, changeType?: string, subscriptionId?: string): Json;
+  /** An item of a lifecycle notification as Graph sends it (4.8). */
+  lifecycleEvent(event: string, subscriptionId?: string): Json;
 
   // --- Graph on a bad day ----------------------------------------------------------------------
 
@@ -223,6 +271,27 @@ const route = (pathname: string): Route | null => {
   return null;
 };
 
+/** `''` for `/v1.0/subscriptions`, the id for `/v1.0/subscriptions/{id}`, and null otherwise. */
+const subscriptionIn = (pathname: string): string | null => {
+  const parts = pathname
+    .split('/')
+    .filter((part) => part !== '')
+    .map((part) => decodeURIComponent(part));
+  if (parts[0] !== 'v1.0' || parts[1] !== 'subscriptions' || parts.length > 3) {
+    return null;
+  }
+  return parts[2] ?? '';
+};
+
+const isJson = (value: unknown): value is Json =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// Outlook messages without resource data: a subscription lasts 10,080 minutes at most (5.4).
+const LONGEST_SUBSCRIPTION_MS = 10_080 * 60_000;
+
+/** A time as Graph writes it in a subscription: seven digits after the second. */
+const graphTime = (time: number): string => new Date(time).toISOString().replace('Z', '0000Z');
+
 const pick = (json: Json, select: string[] | null): Json => {
   if (select === null) {
     return json;
@@ -269,6 +338,7 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
   const queued: Queued[] = [];
   const waiting: Array<() => void> = [];
   const interceptors: Array<(request: GraphRequest) => Interception | Promise<Interception>> = [];
+  const subscriptions = new Map<string, FakeSubscription>();
   let sequence = 0;
   let folderCount = 0;
   let messageCount = 0;
@@ -547,7 +617,166 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     return json(200, body);
   };
 
-  const answer = (request: GraphRequest): Response => {
+  /** The subscriptions that have not run out. Graph removes the others by itself. */
+  const heldSubscriptions = (): FakeSubscription[] => {
+    for (const [id, subscription] of subscriptions) {
+      if (Date.parse(subscription.expirationDateTime) <= Date.now()) {
+        subscriptions.delete(id);
+      }
+    }
+    return [...subscriptions.values()];
+  };
+
+  const subscriptionJson = (subscription: FakeSubscription, withClientState: boolean): Json => ({
+    id: subscription.id,
+    resource: subscription.resource,
+    applicationId: '11111111-2222-4333-8444-555555555555',
+    changeType: subscription.changeType,
+    clientState: withClientState ? subscription.clientState : null,
+    notificationUrl: subscription.notificationUrl,
+    lifecycleNotificationUrl: subscription.lifecycleNotificationUrl,
+    expirationDateTime: subscription.expirationDateTime,
+    creatorId: microsoft.user.oid,
+    latestSupportedTlsVersion: 'v1_2',
+    includeResourceData: null,
+    notificationQueryOptions: null,
+  });
+
+  /** The new expiry a request asks for, when Graph accepts it. */
+  const expiryIn = (body: unknown): number | null => {
+    const asked = isJson(body) ? body.expirationDateTime : undefined;
+    const time = typeof asked === 'string' ? Date.parse(asked) : Number.NaN;
+    const ahead = time - Date.now();
+    return Number.isNaN(time) || ahead <= 0 || ahead > LONGEST_SUBSCRIPTION_MS ? null : time;
+  };
+
+  /** The validation handshake of 4.8, as Graph sends it and as Graph judges the answer. */
+  const passesValidation = async (address: string): Promise<boolean> => {
+    graph.handshakes.push(address);
+    if (graph.webhook === null) {
+      return true;
+    }
+    const count = String(graph.handshakes.length).padStart(12, '0');
+    const token = `Validation: Testing client application reachability for subscription Request-Id: 00000000-0000-4000-9000-${count}`;
+    const url = new URL(address);
+    // Spaces travel as plus signs, as Graph sends them.
+    url.searchParams.set('validationToken', token);
+    try {
+      const response = await graph.webhook(
+        new Request(url, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+      );
+      const type = response.headers.get('content-type') ?? '';
+      return (
+        response.status === 200 && /^text\/plain\b/i.test(type) && (await response.text()) === token
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const createSubscription = async (request: GraphRequest): Promise<Response> => {
+    const body = request.body;
+    const expiry = expiryIn(body);
+    if (
+      !isJson(body) ||
+      expiry === null ||
+      typeof body.changeType !== 'string' ||
+      typeof body.resource !== 'string' ||
+      typeof body.notificationUrl !== 'string' ||
+      !body.notificationUrl.startsWith('https://')
+    ) {
+      return badRequest();
+    }
+    const { changeType, resource, notificationUrl } = body;
+    const exists = (): boolean =>
+      heldSubscriptions().some(
+        (held) => held.changeType === changeType && held.resource === resource,
+      );
+    if (exists()) {
+      return json(409, graphError('ExtensionError'));
+    }
+    const lifecycleNotificationUrl =
+      typeof body.lifecycleNotificationUrl === 'string' ? body.lifecycleNotificationUrl : null;
+    for (const address of [notificationUrl, lifecycleNotificationUrl]) {
+      if (address !== null && !(await passesValidation(address))) {
+        return json(400, graphError('ValidationError'));
+      }
+    }
+    // Another request may have created one while the address was being checked.
+    if (exists()) {
+      return json(409, graphError('ExtensionError'));
+    }
+    const subscription: FakeSubscription = {
+      // Random, as Graph's are: two mailboxes never get the same id.
+      id: randomUUID(),
+      changeType,
+      resource,
+      notificationUrl,
+      lifecycleNotificationUrl,
+      clientState: typeof body.clientState === 'string' ? body.clientState : null,
+      expirationDateTime: graphTime(expiry),
+      immutableIds: viewOf(request).immutableIds,
+    };
+    subscriptions.set(subscription.id, subscription);
+    return json(201, {
+      '@odata.context': `${BASE}/$metadata#subscriptions/$entity`,
+      ...subscriptionJson(subscription, true),
+    });
+  };
+
+  const answerForSubscriptions = async (request: GraphRequest, id: string): Promise<Response> => {
+    const held = heldSubscriptions();
+    const sendsJson = (request.headers['content-type'] ?? '').startsWith('application/json');
+    if (id === '') {
+      if (request.method === 'GET') {
+        return json(200, {
+          '@odata.context': `${BASE}/$metadata#subscriptions`,
+          value: held.map((subscription) => subscriptionJson(subscription, false)),
+        });
+      }
+      return request.method === 'POST' && sendsJson ? createSubscription(request) : badRequest();
+    }
+    const subscription = subscriptions.get(id);
+    if (subscription === undefined) {
+      return json(404, graphError('ResourceNotFound'));
+    }
+    if (request.method === 'DELETE') {
+      subscriptions.delete(id);
+      return json(204, undefined);
+    }
+    const expiry = expiryIn(request.body);
+    if (request.method !== 'PATCH' || !sendsJson || expiry === null) {
+      return badRequest();
+    }
+    subscription.expirationDateTime = graphTime(expiry);
+    return json(200, {
+      '@odata.context': `${BASE}/$metadata#subscriptions/$entity`,
+      ...subscriptionJson(subscription, false),
+    });
+  };
+
+  /** The subscription a notification is for. */
+  const subscriptionFor = (id: string | undefined): FakeSubscription => {
+    const held = heldSubscriptions();
+    const found = id === undefined ? (held.length === 1 ? held[0] : undefined) : subscriptions.get(id);
+    if (found === undefined) {
+      throw new Error(
+        id === undefined
+          ? `Graph holds ${held.length} subscriptions, so say which one the notification is for.`
+          : `Graph holds no subscription ${id}.`,
+      );
+    }
+    return found;
+  };
+
+  // In a notification Graph gives the expiry with an offset, not with a Z.
+  const expiryInNotification = (subscription: FakeSubscription): string =>
+    subscription.expirationDateTime.replace('Z', '+00:00');
+
+  const answer = (request: GraphRequest): Response | Promise<Response> => {
     const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1];
     const issued = microsoft.issued.some((tokens) => tokens.accessToken === token);
     if (token === undefined || !issued || refusedTokens.has(token) || graph.refusesEveryToken) {
@@ -555,6 +784,10 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     }
     if (!graph.mailboxEnabled) {
       return json(404, graphError('MailboxNotEnabledForRESTAPI'));
+    }
+    const subscriptionId = subscriptionIn(request.path);
+    if (subscriptionId !== null) {
+      return answerForSubscriptions(request, subscriptionId);
     }
     const target = route(request.path);
     if (target === null || request.method !== 'GET') {
@@ -608,6 +841,8 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     maxPageSize: null,
     mailboxEnabled: true,
     refusesEveryToken: false,
+    webhook: null,
+    handshakes: [],
 
     async fetch(input, init) {
       const text = input instanceof Request ? input.url : String(input);
@@ -625,6 +860,7 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
         path: address.pathname,
         query: Object.fromEntries(address.searchParams),
         headers,
+        body: typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined,
       };
       graph.requests.push(request);
       waiting.splice(0).forEach((resolve) => resolve());
@@ -674,7 +910,7 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
             return json(taken.status, taken.body, taken.headers);
           }
         }
-        return answer(request);
+        return await answer(request);
       } finally {
         inFlight -= 1;
       }
@@ -788,6 +1024,62 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
 
     message(id) {
       return { ...storedMessage(id) };
+    },
+
+    subscriptions() {
+      return heldSubscriptions().map((subscription) => ({ ...subscription }));
+    },
+
+    addSubscription(subscription = {}) {
+      const id = randomUUID();
+      subscriptions.set(id, {
+        changeType: 'created,updated,deleted',
+        resource: 'me/messages',
+        notificationUrl: 'https://an-earlier-address.example/webhook/graph',
+        lifecycleNotificationUrl: 'https://an-earlier-address.example/webhook/graph',
+        clientState: 'the-client-state-of-an-earlier-run',
+        expirationDateTime: graphTime(Date.now() + 24 * 60 * 60_000),
+        immutableIds: true,
+        ...subscription,
+        id,
+      });
+      return id;
+    },
+
+    removeSubscription(id) {
+      subscriptionFor(id);
+      subscriptions.delete(id);
+    },
+
+    notification(messageId, changeType = 'updated', subscriptionId) {
+      const subscription = subscriptionFor(subscriptionId);
+      const id = subscription.immutableIds ? messageId : `MUTABLE-${messageId}`;
+      const path = `Users/${microsoft.user.oid}/Messages/${id}`;
+      return {
+        subscriptionId: subscription.id,
+        subscriptionExpirationDateTime: expiryInNotification(subscription),
+        changeType,
+        resource: path,
+        resourceData: {
+          '@odata.type': '#Microsoft.Graph.Message',
+          '@odata.id': path,
+          '@odata.etag': `W/"${messageId}"`,
+          id,
+        },
+        clientState: subscription.clientState,
+        tenantId: PERSONAL_TENANT_ID,
+      };
+    },
+
+    lifecycleEvent(event, subscriptionId) {
+      const subscription = subscriptionFor(subscriptionId);
+      return {
+        subscriptionId: subscription.id,
+        subscriptionExpirationDateTime: expiryInNotification(subscription),
+        tenantId: PERSONAL_TENANT_ID,
+        clientState: subscription.clientState,
+        lifecycleEvent: event,
+      };
     },
 
     refuseTokensIssuedSoFar() {

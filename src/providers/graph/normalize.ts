@@ -1,12 +1,12 @@
 /**
- * Graph's JSON for a message or a folder, turned into the engine's own shapes (CONTRACT.md 6.3,
- * 7.6). Each function returns null for an entry that cannot be used.
+ * Graph's JSON for a message, a folder or a subscription, turned into the engine's own shapes
+ * (CONTRACT.md 6.3, 7.6). Each function returns null for an entry that cannot be used.
  *
  * The course has this step in src/sync/normalize.ts. Here it belongs to the provider: the sync
  * never sees Graph's JSON (rule 1 of src/types/provider.ts).
  */
 import type { Message, Recipient } from '../../types/message';
-import type { FolderChange, MessageChange } from '../../types/provider';
+import type { FolderChange, MessageChange, Watch } from '../../types/provider';
 
 type Json = Record<string, unknown>;
 
@@ -146,4 +146,14 @@ export function messageChangeFrom(entry: unknown): MessageChange | null {
     isRead: typeof entry.isRead === 'boolean' ? entry.isRead : null,
     lastModifiedDateTime: utc(entry.lastModifiedDateTime),
   };
+}
+
+/** A subscription of Graph as the engine's watch: its id, and its expiry in UTC (5.4). */
+export function watchFrom(entry: unknown): Watch | null {
+  if (!isRecord(entry)) {
+    return null;
+  }
+  const id = idOf(entry);
+  const expiresAt = utc(entry.expirationDateTime);
+  return id === null || expiresAt === null ? null : { id, expiresAt };
 }
