@@ -11,7 +11,12 @@ import { randomUUID } from 'node:crypto';
 
 import type { FolderStore, FolderTree, TreeFolder } from '../../src/db/folders';
 import type { MessageStore } from '../../src/db/messages';
-import type { SyncStateStore } from '../../src/db/sync-states';
+import {
+  isSubscriptionId,
+  SUBSCRIPTION_ID_MAX_LENGTH,
+  SUBSCRIPTIONS_PER_CALL,
+} from '../../src/db/sync-states';
+import type { NewSubscription, SyncStateStore } from '../../src/db/sync-states';
 import type { Message } from '../../src/types/message';
 
 export interface MirrorStores {
@@ -24,6 +29,7 @@ export interface MirrorStores {
 
 const START = Date.parse('2026-12-21T10:00:00.000Z');
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 
 /** A moment, counted in milliseconds from the start of the test's clock. */
 const at = (milliseconds: number): string => new Date(START + milliseconds).toISOString();
@@ -117,6 +123,8 @@ export function describeMirrorStores(
           initialSyncedAt: null,
           catchUpRequestedAt: null,
           catchUpStartedAt: null,
+          subscriptionId: null,
+          subscriptionExpiresAt: null,
         });
       });
 
@@ -250,8 +258,428 @@ export function describeMirrorStores(
           initialSyncedAt: null,
           catchUpRequestedAt: null,
           catchUpStartedAt: null,
+          subscriptionId: null,
+          subscriptionExpiresAt: null,
         });
         expect(await stores.syncStates.claimCatchUp(second, at(2_000))).toBe(true);
+      });
+    });
+
+    describe('the subscription of an account', () => {
+      const HASH = 'ab'.repeat(32);
+      const OTHER_HASH = 'cd'.repeat(32);
+
+      // Fresh ids every time: the column is unique, and a database may hold rows of another run.
+      const subscription = (changes: Partial<NewSubscription> = {}): NewSubscription => ({
+        subscriptionId: randomUUID(),
+        expiresAt: at(6 * DAY),
+        clientStateHash: HASH,
+        replaces: [],
+        now: at(0),
+        ...changes,
+      });
+
+      /** A fresh account with a sync state: still in mailbox setup, or past it with nothing requested. */
+      const account = async (stage: 'in setup' | 'set up'): Promise<string> => {
+        const accountId = await stores.newAccount();
+        await stores.syncStates.create(accountId);
+        if (stage === 'set up') {
+          await stores.syncStates.completeMailboxSetup(accountId, at(0));
+          await stores.syncStates.clearCatchUpRequest(accountId, at(0));
+        }
+        return accountId;
+      };
+
+      test('a stored one is read with its id and its expiry', async () => {
+        const accountId = await account('in setup');
+        const stored = subscription();
+
+        expect(await stores.syncStates.storeSubscription(accountId, stored)).toBe(true);
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(stored.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(stored.expiresAt));
+      });
+
+      test('during mailbox setup, storing one requests no catch-up', async () => {
+        const accountId = await account('in setup');
+
+        await stores.syncStates.storeSubscription(accountId, subscription({ now: at(5_000) }));
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.catchUpRequestedAt).toBeNull();
+        expect(state?.initialSyncedAt).toBeNull();
+      });
+
+      test('after mailbox setup, storing one requests a catch-up in the same write', async () => {
+        const accountId = await account('set up');
+
+        await stores.syncStates.storeSubscription(accountId, subscription({ now: at(5_000) }));
+
+        const state = await stores.syncStates.get(accountId);
+        expect(instant(state?.catchUpRequestedAt)).toBe(instant(at(5_000)));
+        expect(instant(state?.initialSyncedAt)).toBe(instant(at(0)));
+      });
+
+      test('one is not stored over another that the caller does not name as gone', async () => {
+        const accountId = await account('set up');
+        const first = subscription();
+        await stores.syncStates.storeSubscription(accountId, first);
+        await stores.syncStates.clearCatchUpRequest(accountId, first.now);
+
+        const stored = await stores.syncStates.storeSubscription(
+          accountId,
+          subscription({ replaces: [randomUUID()], clientStateHash: OTHER_HASH, now: at(9_000) }),
+        );
+
+        expect(stored).toBe(false);
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(first.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(first.expiresAt));
+        // The write that was refused has requested nothing either.
+        expect(state?.catchUpRequestedAt).toBeNull();
+        expect(await stores.syncStates.findSubscriptions([first.subscriptionId])).toEqual([
+          { subscriptionId: first.subscriptionId, accountId, clientStateHash: HASH },
+        ]);
+      });
+
+      test('one is stored over another that the caller names as gone', async () => {
+        const accountId = await account('in setup');
+        const first = subscription();
+        await stores.syncStates.storeSubscription(accountId, first);
+        const second = subscription({
+          replaces: [randomUUID(), first.subscriptionId],
+          expiresAt: at(7 * DAY),
+          clientStateHash: OTHER_HASH,
+        });
+
+        expect(await stores.syncStates.storeSubscription(accountId, second)).toBe(true);
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(second.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(second.expiresAt));
+        expect(
+          await stores.syncStates.findSubscriptions([first.subscriptionId, second.subscriptionId]),
+        ).toEqual([
+          { subscriptionId: second.subscriptionId, accountId, clientStateHash: OTHER_HASH },
+        ]);
+      });
+
+      test('a subscription named as gone under an id that no subscription can have is passed over', async () => {
+        // Graph lists the subscriptions that a creation replaces (5.4), and the engine passes
+        // their ids on as they came. One that has not the form of an id stands for nothing: no
+        // account can hold it. What it would mean in the filter of a query is never put to the
+        // test.
+        const odd = [
+          'a,b),subscription_id.not.is.null,or(x.eq.1',
+          '',
+          'x'.repeat(SUBSCRIPTION_ID_MAX_LENGTH + 1),
+        ];
+        const without = await account('in setup');
+        const withOne = await account('in setup');
+        const held = subscription();
+        await stores.syncStates.storeSubscription(withOne, held);
+
+        // An account that holds none takes the new one, as with any other list.
+        const fresh = subscription({ replaces: odd });
+        expect(await stores.syncStates.storeSubscription(without, fresh)).toBe(true);
+        expect((await stores.syncStates.get(without))?.subscriptionId).toBe(fresh.subscriptionId);
+
+        // An account that holds another one keeps it.
+        const refused = subscription({ replaces: odd, clientStateHash: OTHER_HASH });
+        expect(await stores.syncStates.storeSubscription(withOne, refused)).toBe(false);
+        expect((await stores.syncStates.get(withOne))?.subscriptionId).toBe(held.subscriptionId);
+
+        // And the ids beside it in the list count as ever.
+        const next = subscription({ replaces: [...odd, held.subscriptionId] });
+        expect(await stores.syncStates.storeSubscription(withOne, next)).toBe(true);
+        expect((await stores.syncStates.get(withOne))?.subscriptionId).toBe(next.subscriptionId);
+      });
+
+      test('each subscription is found with its account and the hash of its clientState', async () => {
+        const first = await account('in setup');
+        const second = await account('set up');
+        const ofFirst = subscription();
+        const ofSecond = subscription({ clientStateHash: OTHER_HASH });
+        await stores.syncStates.storeSubscription(first, ofFirst);
+        await stores.syncStates.storeSubscription(second, ofSecond);
+
+        const found = await stores.syncStates.findSubscriptions([
+          ofSecond.subscriptionId,
+          randomUUID(),
+          ofFirst.subscriptionId,
+        ]);
+
+        expect(found).toHaveLength(2);
+        expect(found).toEqual(
+          expect.arrayContaining([
+            { subscriptionId: ofFirst.subscriptionId, accountId: first, clientStateHash: HASH },
+            {
+              subscriptionId: ofSecond.subscriptionId,
+              accountId: second,
+              clientStateHash: OTHER_HASH,
+            },
+          ]),
+        );
+      });
+
+      test('a subscription that was not asked for is not among those found', async () => {
+        const first = await account('in setup');
+        const second = await account('set up');
+        const ofFirst = subscription();
+        const ofSecond = subscription({ clientStateHash: OTHER_HASH });
+        await stores.syncStates.storeSubscription(first, ofFirst);
+        await stores.syncStates.storeSubscription(second, ofSecond);
+
+        expect(await stores.syncStates.findSubscriptions([ofSecond.subscriptionId])).toEqual([
+          {
+            subscriptionId: ofSecond.subscriptionId,
+            accountId: second,
+            clientStateHash: OTHER_HASH,
+          },
+        ]);
+      });
+
+      test('nothing is found for an id that no account holds, or for no ids', async () => {
+        // An account without a subscription is no match for any id.
+        await account('in setup');
+
+        expect(await stores.syncStates.findSubscriptions([randomUUID(), 'null', 'x'])).toEqual([]);
+        expect(await stores.syncStates.findSubscriptions([])).toEqual([]);
+      });
+
+      test('one call looks for at most 100 subscriptions', async () => {
+        const accountId = await account('in setup');
+        const stored = subscription();
+        await stores.syncStates.storeSubscription(accountId, stored);
+        const others = Array.from({ length: SUBSCRIPTIONS_PER_CALL - 1 }, () => randomUUID());
+
+        expect(
+          await stores.syncStates.findSubscriptions([...others, stored.subscriptionId]),
+        ).toHaveLength(1);
+        await expect(
+          stores.syncStates.findSubscriptions([...others, stored.subscriptionId, randomUUID()]),
+        ).rejects.toThrow();
+      });
+
+      test('an id is letters, digits and hyphens: any other is neither looked for nor stored', async () => {
+        const accountId = await account('in setup');
+        const held = subscription();
+        await stores.syncStates.storeSubscription(accountId, held);
+        // What such a character means to a database client, or to the address of a query, is
+        // never put to the test: the id does not get that far.
+        const odd = [
+          'a,b',
+          'a"b',
+          'a\\b',
+          '(a)',
+          "a'b",
+          'a%b',
+          'a*b',
+          'a b',
+          'a:b',
+          'a.b',
+          'a_b',
+          'a/b',
+          'ä',
+          '✓',
+          'a\u0000b',
+          'a\nb',
+          `${held.subscriptionId} `,
+          `${held.subscriptionId}","${held.subscriptionId}`,
+        ];
+
+        for (const id of odd) {
+          expect(isSubscriptionId(id)).toBe(false);
+          await expect(stores.syncStates.findSubscriptions([id])).rejects.toThrow();
+          await expect(
+            stores.syncStates.findSubscriptions([held.subscriptionId, id]),
+          ).rejects.toThrow();
+          await expect(
+            stores.syncStates.storeSubscription(
+              accountId,
+              subscription({ subscriptionId: id, replaces: [held.subscriptionId] }),
+            ),
+          ).rejects.toThrow();
+        }
+
+        // What the account held is still there.
+        expect((await stores.syncStates.get(accountId))?.subscriptionId).toBe(held.subscriptionId);
+        // An id as Graph gives it, in either case of its letters, is an id.
+        expect(isSubscriptionId(held.subscriptionId)).toBe(true);
+        expect(isSubscriptionId(held.subscriptionId.toUpperCase())).toBe(true);
+      });
+
+      test('an id has at most 64 characters: a longer one is neither looked for nor stored', async () => {
+        // One hundred ids of this length still fit into the address of one query (6.7).
+        expect(SUBSCRIPTION_ID_MAX_LENGTH).toBe(64);
+        const accountId = await account('in setup');
+        const longest = subscription({ subscriptionId: 'x'.repeat(SUBSCRIPTION_ID_MAX_LENGTH) });
+        const tooLong = `${longest.subscriptionId}x`;
+
+        await expect(
+          stores.syncStates.storeSubscription(accountId, subscription({ subscriptionId: tooLong })),
+        ).rejects.toThrow();
+        expect((await stores.syncStates.get(accountId))?.subscriptionId).toBeNull();
+        await expect(stores.syncStates.findSubscriptions([tooLong])).rejects.toThrow();
+
+        expect(await stores.syncStates.storeSubscription(accountId, longest)).toBe(true);
+        // A full call of ids of the longest length.
+        const others = Array.from({ length: SUBSCRIPTIONS_PER_CALL - 1 }, (_, at) =>
+          String(at).padStart(SUBSCRIPTION_ID_MAX_LENGTH, 'y'),
+        );
+        expect(
+          await stores.syncStates.findSubscriptions([...others, longest.subscriptionId]),
+        ).toEqual([
+          {
+            subscriptionId: longest.subscriptionId,
+            accountId,
+            clientStateHash: longest.clientStateHash,
+          },
+        ]);
+      });
+
+      test('a subscription without an id is neither looked for nor stored', async () => {
+        const accountId = await account('in setup');
+
+        expect(isSubscriptionId('')).toBe(false);
+        await expect(
+          stores.syncStates.storeSubscription(accountId, subscription({ subscriptionId: '' })),
+        ).rejects.toThrow();
+        expect((await stores.syncStates.get(accountId))?.subscriptionId).toBeNull();
+        await expect(stores.syncStates.findSubscriptions([''])).rejects.toThrow();
+      });
+
+      test('the expiry of a renewal is stored, and requests no catch-up', async () => {
+        const accountId = await account('set up');
+        const stored = subscription();
+        await stores.syncStates.storeSubscription(accountId, stored);
+        await stores.syncStates.clearCatchUpRequest(accountId, stored.now);
+
+        await stores.syncStates.storeSubscriptionExpiry(
+          accountId,
+          stored.subscriptionId,
+          at(9 * DAY),
+        );
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(stored.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(at(9 * DAY)));
+        expect(state?.catchUpRequestedAt).toBeNull();
+        expect(await stores.syncStates.findSubscriptions([stored.subscriptionId])).toEqual([
+          { subscriptionId: stored.subscriptionId, accountId, clientStateHash: HASH },
+        ]);
+      });
+
+      test('the expiry of a subscription the account no longer holds is not stored', async () => {
+        const accountId = await account('in setup');
+        const stored = subscription();
+        await stores.syncStates.storeSubscription(accountId, stored);
+
+        await stores.syncStates.storeSubscriptionExpiry(accountId, randomUUID(), at(9 * DAY));
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(stored.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(stored.expiresAt));
+      });
+
+      test('clearing takes the subscription away, and nothing else', async () => {
+        const accountId = await account('set up');
+        const stored = subscription({ now: at(3_000) });
+        await stores.syncStates.storeSubscription(accountId, stored);
+
+        await stores.syncStates.clearSubscription(accountId, stored.subscriptionId);
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBeNull();
+        expect(state?.subscriptionExpiresAt).toBeNull();
+        expect(await stores.syncStates.findSubscriptions([stored.subscriptionId])).toEqual([]);
+        expect(instant(state?.initialSyncedAt)).toBe(instant(at(0)));
+        expect(instant(state?.catchUpRequestedAt)).toBe(instant(at(3_000)));
+      });
+
+      test('clearing a subscription the account no longer holds changes nothing', async () => {
+        const accountId = await account('in setup');
+        const stored = subscription();
+        await stores.syncStates.storeSubscription(accountId, stored);
+
+        await stores.syncStates.clearSubscription(accountId, randomUUID());
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(stored.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(stored.expiresAt));
+      });
+
+      test('after a clearing, a new one is stored without naming the old one', async () => {
+        const accountId = await account('in setup');
+        const first = subscription();
+        await stores.syncStates.storeSubscription(accountId, first);
+        await stores.syncStates.clearSubscription(accountId, first.subscriptionId);
+        const second = subscription({ clientStateHash: OTHER_HASH });
+
+        expect(await stores.syncStates.storeSubscription(accountId, second)).toBe(true);
+
+        expect((await stores.syncStates.get(accountId))?.subscriptionId).toBe(
+          second.subscriptionId,
+        );
+      });
+
+      test('clearing or renewing under an id that no subscription can have changes nothing', async () => {
+        const accountId = await account('in setup');
+        const held = subscription();
+        await stores.syncStates.storeSubscription(accountId, held);
+        // An id as Graph might list it (5.4): it is compared as text, and is no part of a filter.
+        const odd = 'a,b),subscription_id.not.is.null,or(x.eq.1';
+
+        await stores.syncStates.clearSubscription(accountId, odd);
+        await stores.syncStates.storeSubscriptionExpiry(accountId, odd, at(9 * DAY));
+
+        const state = await stores.syncStates.get(accountId);
+        expect(state?.subscriptionId).toBe(held.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(held.expiresAt));
+      });
+
+      test('nothing is written for an account that has no sync state', async () => {
+        const accountId = await stores.newAccount();
+        const stored = subscription();
+
+        expect(await stores.syncStates.storeSubscription(accountId, stored)).toBe(false);
+        await stores.syncStates.storeSubscriptionExpiry(accountId, stored.subscriptionId, at(DAY));
+        await stores.syncStates.clearSubscription(accountId, stored.subscriptionId);
+
+        expect(await stores.syncStates.get(accountId)).toBeNull();
+        expect(await stores.syncStates.findSubscriptions([stored.subscriptionId])).toEqual([]);
+      });
+
+      test('one account neither renews nor clears the subscription of another', async () => {
+        const first = await account('in setup');
+        const second = await account('in setup');
+        const ofFirst = subscription();
+        await stores.syncStates.storeSubscription(first, ofFirst);
+
+        await stores.syncStates.storeSubscriptionExpiry(second, ofFirst.subscriptionId, at(9 * DAY));
+        await stores.syncStates.clearSubscription(second, ofFirst.subscriptionId);
+
+        const state = await stores.syncStates.get(first);
+        expect(state?.subscriptionId).toBe(ofFirst.subscriptionId);
+        expect(instant(state?.subscriptionExpiresAt)).toBe(instant(ofFirst.expiresAt));
+        expect((await stores.syncStates.get(second))?.subscriptionId).toBeNull();
+      });
+
+      test('no two accounts hold the same subscription', async () => {
+        const first = await account('in setup');
+        const second = await account('in setup');
+        const shared = subscription();
+        await stores.syncStates.storeSubscription(first, shared);
+
+        await expect(
+          stores.syncStates.storeSubscription(second, { ...shared }),
+        ).rejects.toThrow();
+
+        expect((await stores.syncStates.get(second))?.subscriptionId).toBeNull();
+        expect(await stores.syncStates.findSubscriptions([shared.subscriptionId])).toEqual([
+          { subscriptionId: shared.subscriptionId, accountId: first, clientStateHash: HASH },
+        ]);
       });
     });
 

@@ -8,8 +8,18 @@ import type { Message } from '../types/message';
 import type { FolderRow, FolderStore, FolderTree, StoredFolder } from './folders';
 import { MESSAGES_PER_CALL, messageColumns } from './messages';
 import type { MessageRow, MessageStore, MirroredMessage } from './messages';
-import { CATCH_UP_CLAIM_MS } from './sync-states';
-import type { SyncState, SyncStateRow, SyncStateStore } from './sync-states';
+import {
+  CATCH_UP_CLAIM_MS,
+  isSubscriptionId,
+  SUBSCRIPTIONS_PER_CALL,
+} from './sync-states';
+import type {
+  NewSubscription,
+  StoredSubscription,
+  SyncState,
+  SyncStateRow,
+  SyncStateStore,
+} from './sync-states';
 
 export interface InMemoryMirror {
   syncStates: SyncStateStore & {
@@ -140,6 +150,8 @@ export function createInMemoryMirror(): InMemoryMirror {
           initialSyncedAt: row.initial_synced_at,
           catchUpRequestedAt: row.catch_up_requested_at,
           catchUpStartedAt: row.catch_up_started_at,
+          subscriptionId: row.subscription_id,
+          subscriptionExpiresAt: row.subscription_expires_at,
         };
       },
 
@@ -191,6 +203,79 @@ export function createInMemoryMirror(): InMemoryMirror {
           return;
         }
         row.catch_up_requested_at = null;
+        row.updated_at = timeOfWrite();
+      },
+
+      async findSubscriptions(subscriptionIds: string[]): Promise<StoredSubscription[]> {
+        if (subscriptionIds.length > SUBSCRIPTIONS_PER_CALL) {
+          throw new Error(`One call looks for at most ${SUBSCRIPTIONS_PER_CALL} subscriptions.`);
+        }
+        if (!subscriptionIds.every(isSubscriptionId)) {
+          throw new Error('What was to be looked for has not the form of a subscription id.');
+        }
+        const wanted = new Set(subscriptionIds);
+        const found: StoredSubscription[] = [];
+        for (const row of syncStates.values()) {
+          if (row.subscription_id !== null && wanted.has(row.subscription_id)) {
+            found.push({
+              subscriptionId: row.subscription_id,
+              accountId: row.account_id,
+              clientStateHash: row.client_state_hash,
+            });
+          }
+        }
+        return found;
+      },
+
+      async storeSubscription(accountId: string, subscription: NewSubscription): Promise<boolean> {
+        if (!isSubscriptionId(subscription.subscriptionId)) {
+          throw new Error('What was to be stored has not the form of a subscription id.');
+        }
+        const row = syncStates.get(accountId);
+        if (row === undefined) {
+          return false;
+        }
+        const held = row.subscription_id;
+        if (held !== null && !subscription.replaces.includes(held)) {
+          return false;
+        }
+        // The column is unique (6.6).
+        for (const other of syncStates.values()) {
+          if (other !== row && other.subscription_id === subscription.subscriptionId) {
+            throw new Error('Another account holds this subscription already.');
+          }
+        }
+        row.subscription_id = subscription.subscriptionId;
+        row.subscription_expires_at = subscription.expiresAt;
+        row.client_state_hash = subscription.clientStateHash;
+        if (row.initial_synced_at !== null) {
+          row.catch_up_requested_at = subscription.now;
+        }
+        row.updated_at = timeOfWrite();
+        return true;
+      },
+
+      async storeSubscriptionExpiry(
+        accountId: string,
+        subscriptionId: string,
+        expiresAt: string,
+      ): Promise<void> {
+        const row = syncStates.get(accountId);
+        if (row === undefined || row.subscription_id !== subscriptionId) {
+          return;
+        }
+        row.subscription_expires_at = expiresAt;
+        row.updated_at = timeOfWrite();
+      },
+
+      async clearSubscription(accountId: string, subscriptionId: string): Promise<void> {
+        const row = syncStates.get(accountId);
+        if (row === undefined || row.subscription_id !== subscriptionId) {
+          return;
+        }
+        row.subscription_id = null;
+        row.subscription_expires_at = null;
+        row.client_state_hash = null;
         row.updated_at = timeOfWrite();
       },
 

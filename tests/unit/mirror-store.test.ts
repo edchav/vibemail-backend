@@ -62,6 +62,63 @@ describe('the in-memory mirror', () => {
     ]);
   });
 
+  test('keeps a subscription in its three columns, and clears all three', async () => {
+    const mirror = createInMemoryMirror();
+    const accountId = newAccountId();
+    await mirror.syncStates.create(accountId);
+    const before = Date.now();
+
+    await mirror.syncStates.storeSubscription(accountId, {
+      subscriptionId: 'subscription-1',
+      expiresAt: storeTestTime(60_000),
+      clientStateHash: 'ab'.repeat(32),
+      replaces: [],
+      now: storeTestTime(1_000),
+    });
+
+    const [stored] = mirror.syncStates.rows();
+    expect(stored).toMatchObject({
+      subscription_id: 'subscription-1',
+      subscription_expires_at: storeTestTime(60_000),
+      client_state_hash: 'ab'.repeat(32),
+      catch_up_requested_at: null,
+    });
+    expect(Date.parse(stored.updated_at)).toBeGreaterThanOrEqual(before);
+
+    await mirror.syncStates.clearSubscription(accountId, 'subscription-1');
+
+    expect(mirror.syncStates.rows()[0]).toMatchObject({
+      subscription_id: null,
+      subscription_expires_at: null,
+      client_state_hash: null,
+    });
+  });
+
+  test('a subscription that was refused leaves the row as it was', async () => {
+    const mirror = createInMemoryMirror();
+    const accountId = newAccountId();
+    await mirror.syncStates.create(accountId);
+    await mirror.syncStates.completeMailboxSetup(accountId, storeTestTime(0));
+    await mirror.syncStates.storeSubscription(accountId, {
+      subscriptionId: 'subscription-1',
+      expiresAt: storeTestTime(60_000),
+      clientStateHash: 'ab'.repeat(32),
+      replaces: [],
+      now: storeTestTime(1_000),
+    });
+    const [before] = mirror.syncStates.rows();
+
+    await mirror.syncStates.storeSubscription(accountId, {
+      subscriptionId: 'subscription-2',
+      expiresAt: storeTestTime(90_000),
+      clientStateHash: 'cd'.repeat(32),
+      replaces: [],
+      now: storeTestTime(2_000),
+    });
+
+    expect(mirror.syncStates.rows()).toEqual([before]);
+  });
+
   test('keeps a folder with the twelve columns of CONTRACT.md 6.4', async () => {
     const { mirror, accountId } = await mirrorWithInbox();
 
