@@ -1,6 +1,8 @@
 import { ApiError, errorResponse, withErrors } from '../../src/middleware/error';
 import type { ErrorCode } from '../../src/middleware/error';
 import type { Log } from '../../src/middleware/log';
+import { ProviderError } from '../../src/types/provider';
+import type { ProviderErrorCode } from '../../src/types/provider';
 
 // What every handler shares (CONTRACT.md 3): a handler throws a typed error, and one wrapper
 // turns it into a response in the envelope of 3.1.
@@ -190,5 +192,154 @@ describe('the wrapper around a handler', () => {
     expect(error.mock.calls).toEqual([
       ['{"event":"request-failed","failure":"Error","message":"The store could not be reached."}'],
     ]);
+  });
+});
+
+describe('a failure at the provider (3.4, 3.5)', () => {
+  // Every code that a provider can cause and a JSON response can carry, with its status.
+  const PROVIDER_FAILURES = [
+    ['PROVIDER_REJECTED', 400],
+    ['REAUTH_REQUIRED', 401],
+    ['PROVIDER_FORBIDDEN', 403],
+    ['MAILBOX_NOT_AVAILABLE', 403],
+    ['PAYLOAD_TOO_LARGE', 413],
+    ['RATE_LIMITED', 429],
+    ['PROVIDER_UNAVAILABLE', 502],
+    ['PROVIDER_TIMEOUT', 504],
+  ] as const;
+
+  // What a careless provider could put into its error: the words of Graph, with a token in them.
+  const NOT_FOR_A_CALLER = 'Graph says: the token access-token-1 is not valid for sam@example.com.';
+
+  const answerTo = (error: unknown, lines: Logged[] = []): Promise<Response> =>
+    withErrors(async () => {
+      throw error;
+    }, logInto(lines))(aRequest());
+
+  test.each(PROVIDER_FAILURES)('%s is answered with %i, under its own code', async (code, status) => {
+    const response = await answerTo(new ProviderError(code, 'Words of the provider.'));
+
+    expect(response.status).toBe(status);
+    expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    expect(await response.json()).toEqual({
+      error: { code, message: expect.stringMatching(/^[A-Z].+\.$/), details: [] },
+    });
+  });
+
+  test.each(PROVIDER_FAILURES)('%s is told in the engine’s words, whatever the error says', async (code) => {
+    const response = await answerTo(new ProviderError(code, NOT_FOR_A_CALLER));
+    const text = await response.text();
+
+    // No response carries a token or the text of a Graph error (3.1).
+    expect(text).not.toContain('access-token-1');
+    expect(text).not.toContain('sam@example.com');
+    expect(text).not.toContain('Graph says');
+  });
+
+  test('is logged as a warning, with the provider’s code and its id for the request (3.7)', async () => {
+    const lines: Logged[] = [];
+
+    await answerTo(
+      new ProviderError('PROVIDER_UNAVAILABLE', NOT_FOR_A_CALLER, {
+        providerCode: 'ServiceUnavailable',
+        providerRequestId: '00000000-0000-4000-8000-000000000001',
+      }),
+      lines,
+    );
+
+    expect(lines).toEqual([
+      {
+        level: 'warn',
+        event: 'provider-failed',
+        fields: {
+          failure: 'PROVIDER_UNAVAILABLE',
+          providerCode: 'ServiceUnavailable',
+          providerRequestId: '00000000-0000-4000-8000-000000000001',
+        },
+      },
+    ]);
+  });
+
+  test.each(['30', 'Wed, 23 Dec 2026 07:28:00 GMT'])(
+    'RATE_LIMITED carries the Retry-After of the provider, copied as it came: %s',
+    async (retryAfter) => {
+      const response = await answerTo(
+        new ProviderError('RATE_LIMITED', 'Words of the provider.', { retryAfter }),
+      );
+
+      expect(response.status).toBe(429);
+      expect(response.headers.get('retry-after')).toBe(retryAfter);
+      // Whatever else the answer carries is what every error response carries.
+      expect([...response.headers.keys()].sort()).toEqual(['content-type', 'retry-after']);
+    },
+  );
+
+  test('RATE_LIMITED carries no Retry-After when the provider named none', async () => {
+    const response = await answerTo(new ProviderError('RATE_LIMITED', 'Words of the provider.'));
+
+    expect(response.status).toBe(429);
+    expect([...response.headers.keys()]).toEqual(['content-type']);
+  });
+
+  test('no other code carries a Retry-After', async () => {
+    const response = await answerTo(
+      new ProviderError('PROVIDER_UNAVAILABLE', 'Words of the provider.', { retryAfter: '30' }),
+    );
+
+    expect(response.status).toBe(502);
+    expect([...response.headers.keys()]).toEqual(['content-type']);
+  });
+
+  test.each([
+    ['a line break', '30\r\nX-Injected: 1'],
+    ['a NUL', '30\u0000'],
+    ['a character that no header holds', 'in 30 seconds ✉'],
+  ])('a Retry-After with %s is left out, and the answer still goes', async (_what, retryAfter) => {
+    const response = await answerTo(
+      new ProviderError('RATE_LIMITED', 'Words of the provider.', { retryAfter }),
+    );
+
+    expect(response.status).toBe(429);
+    expect([...response.headers.keys()]).toEqual(['content-type']);
+    expect(await response.json()).toMatchObject({ error: { code: 'RATE_LIMITED', details: [] } });
+  });
+
+  // The two codes of a sign-in travel in a redirect (4.1). Outside the callback they are a
+  // failure of the engine's own.
+  test.each<ProviderErrorCode>(['OAUTH_CODE_EXCHANGE_FAILED', 'OAUTH_INSUFFICIENT_SCOPE'])(
+    '%s is no code of a JSON response: it ends as 500 INTERNAL_ERROR, and is logged',
+    async (code) => {
+      const lines: Logged[] = [];
+
+      const response = await answerTo(new ProviderError(code, NOT_FOR_A_CALLER), lines);
+      const text = await response.text();
+
+      expect(response.status).toBe(500);
+      expect(JSON.parse(text)).toEqual({
+        error: { code: 'INTERNAL_ERROR', message: expect.any(String), details: [] },
+      });
+      expect(text).not.toContain(code);
+      expect(text).not.toContain('access-token-1');
+      expect(lines).toEqual([
+        {
+          level: 'error',
+          event: 'request-failed',
+          fields: { failure: code, providerCode: null, providerRequestId: null },
+        },
+      ]);
+    },
+  );
+
+  // Compile-time: the table above is every code that both a provider and a response know. A
+  // code added to either side has to be added here, or the type check of the tests fails.
+  type Equal<A, B> =
+    (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+  type Assert<Proof extends true> = Proof;
+  type InTheTable = (typeof PROVIDER_FAILURES)[number][0];
+  const proof: Assert<Equal<InTheTable, Extract<ProviderErrorCode, ErrorCode>>> = true;
+
+  test('the table names every code that both a provider and a response know', () => {
+    expect(proof).toBe(true);
+    expect(new Set(PROVIDER_FAILURES.map(([code]) => code)).size).toBe(PROVIDER_FAILURES.length);
   });
 });
