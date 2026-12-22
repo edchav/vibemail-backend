@@ -2,20 +2,17 @@
  * The sync: what keeps an account's mirror in line with its mailbox (CONTRACT.md section 5).
  */
 import type { StoredFolder } from '../db/folders';
+import { DELIVERY_CUT_OFF_MS } from '../db/webhook-deliveries';
 import { runFolderRound } from './folders';
-import { applyId, runDeltaRound, setUpFolder } from './messages';
+import { runDeltaRound, setUpFolder } from './messages';
+import { handleNotifications } from './notifications';
+import type { Notifications } from './notifications';
+import { ensureSubscription, renewSubscription } from './subscription';
 import { grantHasEnded, timeNow } from './work';
-import type { SyncOptions, Work } from './work';
+import type { SyncFailure, SyncOptions, Work } from './work';
 
-export type { SyncMailbox, SyncOptions } from './work';
-
-/** One step of a catch-up that failed, for the caller's log (3.7). */
-export interface SyncFailure {
-  step: 'folders' | 'folder';
-  /** The folder whose messages could not be brought up to date. Null for the folder round. */
-  folderId: string | null;
-  error: unknown;
-}
+export type { Notifications } from './notifications';
+export type { SyncFailure, SyncMailbox, SyncOptions } from './work';
 
 export type CatchUpResult =
   | {
@@ -27,12 +24,35 @@ export type CatchUpResult =
 
 export interface Sync {
   setUpMailbox(): Promise<void>;
+  /** At a later sign-in (5.11): makes sure the account has a live subscription. */
+  repair(): Promise<void>;
   runFolderRound(): Promise<void>;
-  applyId(messageId: string): Promise<void>;
+  /**
+   * Handles the items that one delivery of the webhook holds for the account (5.8, 5.9). When it
+   * resolves, every item is handled (4.8): its work is done, or a catch-up is requested for it.
+   * It returns the steps that failed. It rejects when an item is not handled, which is when the
+   * store could not be read or the request for the catch-up could not be written: the row that
+   * notes the delivery then has to stay.
+   */
+  handleNotifications(items: Notifications): Promise<SyncFailure[]>;
   runCatchUp(): Promise<CatchUpResult>;
 }
 
 const isInbox = (folder: StoredFolder): boolean => folder.wellKnownName === 'inbox';
+
+/**
+ * The look that comes before a catch-up (5.10). A delivery of the webhook whose row is older
+ * than any function runs was cut off before its work was done: a catch-up is requested for it,
+ * and only then are the rows deleted.
+ */
+async function lookForCutOffDeliveries(work: Work): Promise<void> {
+  const before = new Date(Date.now() - DELIVERY_CUT_OFF_MS).toISOString();
+  if (!(await work.deliveries.hasOlderThan(work.accountId, before))) {
+    return;
+  }
+  await work.syncStates.requestCatchUp(work.accountId, timeNow());
+  await work.deliveries.removeOlderThan(work.accountId, before);
+}
 
 /** Steps 3 and 4 of a catch-up (5.10). Returns the steps that failed. */
 async function bringUpToDate(work: Work): Promise<SyncFailure[]> {
@@ -67,7 +87,7 @@ async function bringUpToDate(work: Work): Promise<SyncFailure[]> {
 }
 
 export function createSync(options: SyncOptions): Sync {
-  const work: Work = { ...options, folderSearches: new Map() };
+  const work: Work = { ...options, folderSearches: new Map(), subscriptionIsFresh: false };
   const { accountId } = work;
   return {
     async setUpMailbox() {
@@ -80,6 +100,7 @@ export function createSync(options: SyncOptions): Sync {
         return;
       }
       await runFolderRound(work, { partOfCatchUp: false });
+      await ensureSubscription(work);
       const folders = await work.folders.list(accountId);
       const inbox = folders.find((folder) => folder.wellKnownName === 'inbox');
       if (inbox === undefined || !inbox.synced) {
@@ -89,18 +110,16 @@ export function createSync(options: SyncOptions): Sync {
       await work.syncStates.completeMailboxSetup(accountId, timeNow());
     },
 
+    repair: () => ensureSubscription(work),
+
     runFolderRound: () => runFolderRound(work, { partOfCatchUp: false }),
 
-    async applyId(messageId) {
-      try {
-        await applyId(work, messageId);
-      } catch (error) {
-        await work.syncStates.requestCatchUp(accountId, timeNow());
-        throw error;
-      }
-    },
+    handleNotifications: (items) => handleNotifications(work, items),
 
     async runCatchUp() {
+      // Whatever state the account is in: the request then waits until a catch-up can run.
+      await lookForCutOffDeliveries(work);
+
       const account = await work.accounts.getTokens(accountId);
       if (account?.status === 'reauth_required') {
         return { status: 'not-run', reason: 'reauth-required' };
@@ -119,11 +138,20 @@ export function createSync(options: SyncOptions): Sync {
         return { status: 'not-run', reason: 'already-running' };
       }
       let remembered: string | null = null;
-      let failures: SyncFailure[];
+      const failures: SyncFailure[] = [];
       try {
-        // Step 2. A request that is made from here on is not this catch-up's to clear.
-        remembered = (await work.syncStates.get(accountId))?.catchUpRequestedAt ?? null;
-        failures = await bringUpToDate(work);
+        // Step 2. A failure here does not stop the catch-up, unless it is the end of the grant.
+        try {
+          await renewSubscription(work);
+        } catch (error) {
+          failures.push({ step: 'subscription', folderId: null, error });
+        }
+        if (!failures.some((failure) => grantHasEnded(failure.error))) {
+          // This comes last in step 2: creating a subscription requests a catch-up, and this
+          // one is already the answer. A request made from here on is not this one's to clear.
+          remembered = (await work.syncStates.get(accountId))?.catchUpRequestedAt ?? null;
+          failures.push(...(await bringUpToDate(work)));
+        }
       } finally {
         // Step 5. The store releases the claim only while it is still this catch-up's.
         await work.syncStates.releaseCatchUp(accountId, startedAt);

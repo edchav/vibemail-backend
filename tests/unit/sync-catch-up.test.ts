@@ -5,6 +5,7 @@ import { graphError } from '../helpers/fake-graph';
 import type { GraphRequest } from '../helpers/fake-graph';
 import {
   addMail,
+  changed,
   createSyncWorld,
   failureOf,
   firstLoads,
@@ -20,11 +21,12 @@ import type { SyncLook, SyncWorld } from '../helpers/sync-world';
 // yet and brings the others up to date through their delta links. Microsoft is faked at the HTTP
 // boundary (2.2) and the stores are in memory. No test here uses a network or a database.
 //
-// The subscription step of a catch-up (5.10, step 2) and the look at the deliveries that are
-// still open arrive with the webhook, and are not tested here.
+// The subscription step of a catch-up (5.10, step 2) and the look for deliveries of the webhook
+// that were cut off are tested with the subscription, in sync-subscription.test.ts.
 
 const EPOCH = Date.parse('1970-01-01T00:00:00Z');
 const FOLDER_TREE = '/v1.0/me/mailFolders/delta';
+const SUBSCRIPTIONS = '/v1.0/subscriptions';
 
 const refused = { status: 403, body: graphError('ErrorAccessDenied') };
 
@@ -111,6 +113,7 @@ describe('whether a catch-up runs (5.10)', () => {
       syncStates: mirror.syncStates,
       folders: mirror.folders,
       messages: mirror.messages,
+      deliveries: world.deliveries,
     });
 
     const result = await sync.runCatchUp();
@@ -265,21 +268,25 @@ describe('the catch-up after the first sign-in (5.3, 5.10)', () => {
     expect(order).toEqual(['inbox-id', 'archive-id', 'archive-id']);
   });
 
-  it('starts with a folder round', async () => {
+  it('starts with the subscription, and then runs a folder round', async () => {
     const { graph } = world;
     await world.sync().setUpMailbox();
     const link = look.state().folders_delta_link;
+    const subscription = look.state().subscription_id;
     const before = graph.requests.length;
 
     await world.sync().runCatchUp();
 
-    expect(graph.requests[before]?.url).toBe(link);
+    const [first, second] = graph.requests.slice(before);
+    expect(`${first?.method} ${first?.path}`).toBe(`PATCH ${SUBSCRIPTIONS}/${subscription}`);
+    expect(second?.url).toBe(link);
   });
 
   it('holds its claim from before its first request to Graph', async () => {
     const { graph } = world;
     await world.sync().setUpMailbox();
-    const held = graph.holdFirst((request) => request.path === FOLDER_TREE);
+    // The first request of all: since step 2 that is the renewal of the subscription.
+    const held = graph.holdFirst(() => true);
     const startedAt = Date.now();
 
     const run = world.sync().runCatchUp();
@@ -334,6 +341,7 @@ describe('the catch-up after the first sign-in (5.3, 5.10)', () => {
           return new Promise<never>(() => undefined);
         },
       },
+      deliveries: world.deliveries,
     });
     void cutOff.runCatchUp();
     await stuck;
@@ -392,6 +400,7 @@ describe('once the mailbox is loaded', () => {
       const tree = look.state().folders_delta_link;
       const links = SYNCED.map((id) => look.folder(id).delta_link);
       const setUpAt = SYNCED.map((id) => look.folder(id).initial_synced_at);
+      const renewal = `https://graph.microsoft.com${SUBSCRIPTIONS}/${look.state().subscription_id}`;
       await requestCatchUp(world);
       const before = graph.requests.length;
       const startedAt = Date.now();
@@ -399,8 +408,13 @@ describe('once the mailbox is loaded', () => {
       const result = await world.sync().runCatchUp();
 
       expect(result).toEqual({ status: 'completed' });
-      // Nothing has changed in Outlook, so these four requests are all there is.
-      expect(graph.requests.slice(before).map((request) => request.url)).toEqual([tree, ...links]);
+      // Nothing has changed in Outlook, so the renewal of the subscription and these four
+      // requests are all there is.
+      expect(graph.requests.slice(before).map((request) => request.url)).toEqual([
+        renewal,
+        tree,
+        ...links,
+      ]);
       for (const [at, id] of SYNCED.entries()) {
         const folder = look.folder(id);
         expect(folder.delta_link).toBe(graph.lastLink('delta', id));
@@ -621,7 +635,8 @@ describe('once the mailbox is loaded', () => {
       }
       jest.useFakeTimers();
       try {
-        await throughTheWaits(failureOf(world.sync().applyId(id)));
+        const failures = await throughTheWaits(world.sync().handleNotifications(changed(id)));
+        expect(failures).toHaveLength(1);
       } finally {
         jest.useRealTimers();
       }
@@ -648,7 +663,7 @@ describe('once the mailbox is loaded', () => {
       graph.addFolder({ id: 'travel', displayName: 'Travel' });
       const mail = addMail(graph, 'travel', 2);
       // The notification: a message in a folder the store does not know.
-      await world.sync().applyId(mail[1]);
+      expect(await world.sync().handleNotifications(changed(mail[1]))).toEqual([]);
       expect(look.folder('travel')).toMatchObject({ synced: true, initial_synced_at: null });
       expect(look.state().catch_up_requested_at).not.toBeNull();
       const before = graph.requests.length;
@@ -741,6 +756,7 @@ describe('once the mailbox is loaded', () => {
         },
         folders: mirror.folders,
         messages: mirror.messages,
+        deliveries: world.deliveries,
       });
 
       const result = await sync.runCatchUp();
@@ -981,9 +997,16 @@ describe('once the mailbox is loaded', () => {
     it('ends its remaining steps when Microsoft no longer honours the grant', async () => {
       const { graph, accounts, accountId } = world;
       graph.changeMessage(inbox[59], { isRead: true });
-      graph.refusesEveryToken = true;
+      // The grant ends after the subscription step: its end in that step is tested with it.
+      graph.intercept((request) => {
+        if (request.path === FOLDER_TREE) {
+          graph.refusesEveryToken = true;
+        }
+        return undefined;
+      });
       await requestCatchUp(world);
       const requested = look.state().catch_up_requested_at;
+      const subscription = look.state().subscription_id;
       const before = graph.requests.length;
 
       const result = await world.sync().runCatchUp();
@@ -997,6 +1020,7 @@ describe('once the mailbox is loaded', () => {
       ]);
       // The folder round was tried, and once more with a new token. Nothing came after it.
       expect(graph.requests.slice(before).map((request) => request.path)).toEqual([
+        `${SUBSCRIPTIONS}/${subscription}`,
         FOLDER_TREE,
         FOLDER_TREE,
       ]);

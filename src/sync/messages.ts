@@ -58,10 +58,10 @@ async function findFolder(work: Work, folderId: string): Promise<StoredFolder | 
 
 /**
  * Applies an id (5.7): reads the message as it is now, wherever it is now, and stores it or
- * removes its row. It rejects when a step fails, and leaves the request for a catch-up to its
- * caller.
+ * removes its row. It rejects when a step fails. The request for a catch-up that step 7 asks
+ * for is its caller's: a delta round keeps its link, and a delivery requests one (5.8).
  */
-export async function applyId(work: Work, messageId: string): Promise<void> {
+async function applyId(work: Work, messageId: string): Promise<void> {
   const { accountId } = work;
   const found = await work.mailbox.getMessage(messageId);
   if (found.status === 'gone') {
@@ -87,10 +87,10 @@ export async function applyId(work: Work, messageId: string): Promise<void> {
 }
 
 /**
- * Applies every id. It rejects when one of them could not be handled: with the end of the grant
- * if that is among the failures, because that ends the work that would come after it as well.
+ * Applies every id, four at a time, and returns what failed. It takes up no further id once the
+ * grant has ended: every request after that would fail the same way.
  */
-async function applyEach(work: Work, ids: string[]): Promise<void> {
+export async function applyAll(work: Work, ids: string[]): Promise<unknown[]> {
   const failures: unknown[] = [];
   let next = 0;
   let ended = false;
@@ -107,6 +107,15 @@ async function applyEach(work: Work, ids: string[]): Promise<void> {
     }
   };
   await Promise.all(Array.from({ length: APPLIES_AT_ONCE }, applyInTurn));
+  return failures;
+}
+
+/**
+ * Applies every id. It rejects when one of them could not be handled: with the end of the grant
+ * if that is among the failures, because that ends the work that would come after it as well.
+ */
+async function applyEach(work: Work, ids: string[]): Promise<void> {
+  const failures = await applyAll(work, ids);
   if (failures.length > 0) {
     throw failures.find(grantHasEnded) ?? failures[0];
   }

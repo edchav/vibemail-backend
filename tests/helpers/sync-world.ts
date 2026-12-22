@@ -8,8 +8,10 @@ import type { MessageRow } from '../../src/db/messages';
 import { createInMemoryMirror } from '../../src/db/mirror.memory';
 import type { InMemoryMirror } from '../../src/db/mirror.memory';
 import type { SyncStateRow } from '../../src/db/sync-states';
+import { createInMemoryWebhookDeliveries } from '../../src/db/webhook-deliveries.memory';
+import type { InMemoryWebhookDeliveries } from '../../src/db/webhook-deliveries.memory';
 import { createSync } from '../../src/sync';
-import type { Sync } from '../../src/sync';
+import type { Notifications, Sync } from '../../src/sync';
 import type { MailboxOptions } from '../../src/types/provider';
 import type { FakeGraph } from './fake-graph';
 import { createGraphWorld } from './graph-world';
@@ -17,18 +19,22 @@ import type { GraphWorld } from './graph-world';
 
 export interface SyncWorld extends GraphWorld {
   mirror: InMemoryMirror;
+  /** The deliveries that the webhook has noted and not finished yet (4.8). */
+  deliveries: InMemoryWebhookDeliveries;
   /** The sync for a new unit of work (3.3). It is background work unless the test says otherwise. */
   sync(mode?: MailboxOptions['mode']): Sync;
 }
 
-/** Two worlds can share one mirror: two accounts, each with a mailbox of its own. */
+/** Two worlds can share their stores: two accounts, each with a mailbox of its own. */
 export async function createSyncWorld(
   mirror: InMemoryMirror = createInMemoryMirror(),
+  deliveries: InMemoryWebhookDeliveries = createInMemoryWebhookDeliveries(),
 ): Promise<SyncWorld> {
   const world = await createGraphWorld();
   return {
     ...world,
     mirror,
+    deliveries,
     sync: (mode = 'background') =>
       createSync({
         accountId: world.accountId,
@@ -37,6 +43,7 @@ export async function createSyncWorld(
         syncStates: mirror.syncStates,
         folders: mirror.folders,
         messages: mirror.messages,
+        deliveries,
       }),
   };
 }
@@ -86,6 +93,15 @@ export function lookInto(world: SyncWorld): SyncLook {
   };
 }
 
+/** What a delivery holds for an account when all its items name messages that changed (5.8). */
+export const changed = (...messageIds: string[]): Notifications => ({
+  messageIds,
+  unreadable: 0,
+  reauthorizationRequired: false,
+  removedSubscriptionId: null,
+  missed: false,
+});
+
 /** Real time that passes, for a test that needs two moments apart. */
 export const pause = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => {
@@ -102,15 +118,55 @@ export async function failureOf(work: Promise<unknown>): Promise<unknown> {
   throw new Error('Expected a failure, and there was none.');
 }
 
-/** Under fake timers: lets the time pass until the work has ended, whatever it waits for. */
-export async function throughTheWaits<T>(work: Promise<T>): Promise<T> {
+/** How many seconds of the faked clock a piece of work gets before a test gives it up. */
+const LONGEST_WORK_S = 600;
+
+/**
+ * Under fake timers: lets the faked clock run until the work has ended. The work may wait for
+ * timers of that clock and for promises. What takes real time, as a file, a thread or the
+ * network does, is not waited for: the clock runs ahead of it.
+ *
+ * It gives up in three cases, so that a failure ends a run and does not hang it:
+ *
+ * - The test that waits is over. Jest does not end the body of a test that ran out of its time,
+ *   and that body would go on turning the clock of the tests that follow it. `test` is the test
+ *   that waits: the one that runs at the call, unless the caller knows better.
+ * - The work has not ended after ten minutes of the faked clock.
+ * - The clock is not faked, or no longer. Jest then lets no time pass and returns at once, and
+ *   a loop of such turns would never let anything else run. A turn in which the clock was set
+ *   back, as `jest.setSystemTime` can do, is taken for this case as well.
+ *
+ * It looks between two turns of the clock, a second each, and cannot give up inside one. A
+ * timer that fires again and again without the clock getting on, as an interval of 0
+ * milliseconds does, keeps a turn from ending, and the run with it. Such a turn ends only when
+ * the timers of the clock are cleared, which a test file can do in an `afterEach`.
+ */
+export async function throughTheWaits<T>(
+  work: Promise<T>,
+  test: string | undefined = expect.getState().currentTestName,
+): Promise<T> {
   let over = false;
   const end = (): void => {
     over = true;
   };
   work.then(end, end);
-  while (!over) {
+  for (let seconds = 0; !over; seconds += 1) {
+    if (expect.getState().currentTestName !== test) {
+      throw new Error('The test that waited for this work is over, and the work has not ended.');
+    }
+    if (seconds === LONGEST_WORK_S) {
+      throw new Error(
+        'The work did not end in ten minutes of the faked clock. ' +
+          'It may wait for something that this clock does not drive.',
+      );
+    }
+    // The clock that Jest drives, whether `Date` is faked with it or not.
+    const before = jest.now();
     await jest.advanceTimersByTimeAsync(1_000);
+    // More than a second is in order: another wait may be turning the same clock.
+    if (jest.now() - before < 1_000) {
+      throw new Error('The clock is not faked: no time passed while the work was waited for.');
+    }
   }
   return work;
 }

@@ -6,13 +6,25 @@ import type { AccountStore } from '../db/accounts';
 import type { FolderStore } from '../db/folders';
 import type { MessageStore } from '../db/messages';
 import type { SyncStateStore } from '../db/sync-states';
+import type { WebhookDeliveryStore } from '../db/webhook-deliveries';
 import { ProviderError } from '../types/provider';
 import type { Mailbox } from '../types/provider';
 
-/** The five operations of the provider that the sync reads the mailbox with (7.6). */
+/**
+ * The operations of the provider that the sync uses (7.6): the five that read the mailbox, and
+ * the four that keep its subscription.
+ */
 export type SyncMailbox = Pick<
   Mailbox,
-  'findWellKnownFolder' | 'listFolderChanges' | 'listMessages' | 'listMessageChanges' | 'getMessage'
+  | 'findWellKnownFolder'
+  | 'listFolderChanges'
+  | 'listMessages'
+  | 'listMessageChanges'
+  | 'getMessage'
+  | 'createWatch'
+  | 'renewWatch'
+  | 'listWatches'
+  | 'stopWatch'
 >;
 
 export interface SyncOptions {
@@ -24,6 +36,16 @@ export interface SyncOptions {
   syncStates: SyncStateStore;
   folders: FolderStore;
   messages: MessageStore;
+  /** Read and cleared by the look for deliveries of the webhook that were cut off (5.10). */
+  deliveries: Pick<WebhookDeliveryStore, 'hasOlderThan' | 'removeOlderThan'>;
+}
+
+/** One step of the sync that failed, for the caller's log (3.7). */
+export interface SyncFailure {
+  step: 'subscription' | 'folders' | 'folder' | 'message';
+  /** The folder whose messages could not be brought up to date. Null for the other steps. */
+  folderId: string | null;
+  error: unknown;
 }
 
 /** A unit of work under way: what it was given, and what it has found out so far. */
@@ -33,6 +55,13 @@ export interface Work extends SyncOptions {
    * folder. Within one unit of work the same folder is looked for only once (5.7, step 3).
    */
   folderSearches: Map<string, Promise<void>>;
+  /**
+   * This unit of work has renewed the account's subscription, or created it. A catch-up of the
+   * same work then leaves its own renewal out (5.10, step 2), as long as the store still names
+   * a live one. A subscription that was found live and kept does not count: nothing was sent
+   * to Graph for it.
+   */
+  subscriptionIsFresh: boolean;
 }
 
 /** The current moment, in the form the stores take: ISO 8601 in UTC. */

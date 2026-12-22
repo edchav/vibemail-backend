@@ -3,6 +3,7 @@ import { ProviderError } from '../../src/types/provider';
 import { graphError } from '../helpers/fake-graph';
 import {
   addMail,
+  changed,
   createSyncWorld,
   failureOf,
   firstLoads,
@@ -433,6 +434,7 @@ describe('folder setup (5.6)', () => {
             lastModifiedDateTime: message.lastModifiedDateTime.replace('Z', '.000+00:00'),
           })),
       },
+      deliveries: world.deliveries,
     });
 
     await sync.setUpMailbox();
@@ -645,7 +647,17 @@ describe('applying an id (5.7)', () => {
     expect(look.state().catch_up_requested_at).toBeNull();
   });
 
-  const apply = (id: string): Promise<void> => world.sync().applyId(id);
+  /**
+   * A change notification for the message (5.8), in a unit of work of its own unless the test
+   * gives one. It ends with the failure of the message, if there is one.
+   */
+  const apply = async (id: string, sync = world.sync()): Promise<void> => {
+    const failures = await sync.handleNotifications(changed(id));
+    if (failures.length > 0) {
+      expect(failures).toEqual([{ step: 'message', folderId: null, error: failures[0].error }]);
+      throw failures[0].error;
+    }
+  };
 
   describe('a message in a synced folder', () => {
     it('fetches the message and stores it (T3.4)', async () => {
@@ -875,9 +887,9 @@ describe('applying an id (5.7)', () => {
       const sync = world.sync();
       const before = graph.requests.length;
       graph.addFolder({ id: 'travel', displayName: 'Travel' });
-      await sync.applyId(graph.addMessage('travel'));
+      await apply(graph.addMessage('travel'), sync);
       graph.addFolder({ id: 'tax', displayName: 'Tax' });
-      await sync.applyId(graph.addMessage('tax'));
+      await apply(graph.addMessage('tax'), sync);
 
       expect(look.folder('travel').synced).toBe(true);
       expect(look.folder('tax').synced).toBe(true);
@@ -894,8 +906,8 @@ describe('applying an id (5.7)', () => {
       const sync = world.sync();
       const before = graph.requests.length;
 
-      await sync.applyId(one);
-      await sync.applyId(two);
+      await apply(one, sync);
+      await apply(two, sync);
 
       expect(folderListings(graph, before)).toBe(1);
       // A folder that is still unknown counts as not synced.
@@ -903,7 +915,7 @@ describe('applying an id (5.7)', () => {
       expect(look.row(two)).toBeUndefined();
 
       // The next unit of work looks again.
-      await world.sync().applyId(three);
+      await apply(three);
       expect(folderListings(graph, before)).toBe(2);
       expect(look.row(three)).toBeUndefined();
     });
@@ -917,7 +929,7 @@ describe('applying an id (5.7)', () => {
       const sync = world.sync();
       const before = graph.requests.length;
 
-      await Promise.all([sync.applyId(one), sync.applyId(two)]);
+      expect(await sync.handleNotifications(changed(one, two))).toEqual([]);
 
       expect(folderListings(graph, before)).toBe(1);
       expect(look.row(one)).toMatchObject({ parent_folder_id: 'travel' });
@@ -983,9 +995,10 @@ describe('applying an id (5.7)', () => {
             throw broken;
           },
         },
+        deliveries: world.deliveries,
       });
 
-      const failure = await failureOf(sync.applyId(id));
+      const failure = await failureOf(apply(id, sync));
 
       expect(failure).toBe(broken);
       expect(look.state().catch_up_requested_at).not.toBeNull();
@@ -1092,8 +1105,7 @@ describe('two accounts (C-4)', () => {
     // A message is deleted in the first mailbox, and another is changed there.
     one.graph.removeMessage(ids[0]);
     one.graph.changeMessage(ids[1], { isRead: true });
-    await one.sync().applyId(ids[0]);
-    await one.sync().applyId(ids[1]);
+    expect(await one.sync().handleNotifications(changed(ids[0], ids[1]))).toEqual([]);
 
     expect(inOne.row(ids[0])).toBeUndefined();
     expect(inOne.row(ids[1])?.is_read).toBe(true);

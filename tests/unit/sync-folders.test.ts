@@ -728,6 +728,7 @@ describe('the folder round (5.5)', () => {
         syncStates: stores.syncStates,
         folders,
         messages: stores.messages,
+        deliveries: world.deliveries,
       });
 
       const failure = await failureOf(sync.runFolderRound());
