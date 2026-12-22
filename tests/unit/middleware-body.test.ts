@@ -1,4 +1,4 @@
-import { BODY_LIMIT_BYTES, readJsonBody } from '../../src/middleware/body';
+import { BODY_LIMIT_BYTES, readDeclaredJsonBody, readJsonBody } from '../../src/middleware/body';
 import { ApiError } from '../../src/middleware/error';
 
 // Reading a request body (CONTRACT.md 3.1, 3.5, 8.5). A handler takes a web-standard Request, so
@@ -211,5 +211,121 @@ describe('a request body over the limit (3.5)', () => {
     const failure = await failureOf(readJsonBody(requestThatBreaksOff([text], callerWentAway())));
 
     expect(failure).toMatchObject({ status: 400, code: 'VALIDATION_ERROR' });
+  });
+});
+
+// "On the endpoints that take a JWT, a request body must be `application/json`" (3.1). The
+// webhook and the cron endpoint are not held to it, because Microsoft and Vercel decide what
+// they send.
+describe('a request body that has to say that it is JSON (3.1)', () => {
+  const URL_OF_AN_API_ENDPOINT = 'https://engine.example/api/v1/messages';
+  const NOT_DECLARED = {
+    status: 400,
+    code: 'VALIDATION_ERROR',
+    details: [{ path: '', message: 'must be sent as application/json' }],
+  };
+
+  // The body goes as bytes: to a body of text, `Request` adds a type of its own.
+  const sentAs = (contentType: string | null, body: string = '{"subject":"Hello"}'): Request =>
+    new Request(URL_OF_AN_API_ENDPOINT, {
+      method: 'POST',
+      headers: contentType === null ? {} : { 'content-type': contentType },
+      body: new TextEncoder().encode(body),
+    });
+
+  test.each([
+    'application/json',
+    'application/json; charset=utf-8',
+    'application/json;charset=UTF-8',
+    'Application/JSON',
+    // HTTP allows a space before the semicolon. One around the whole value never arrives.
+    'application/json ; charset=utf-8',
+  ])('is read when it is sent as "%s"', async (contentType) => {
+    expect(await readDeclaredJsonBody(sentAs(contentType))).toEqual({ subject: 'Hello' });
+  });
+
+  test.each<[string, string | null]>([
+    ['no type at all', null],
+    ['an empty type', ''],
+    ['plain text', 'text/plain;charset=UTF-8'],
+    ['a form', 'application/x-www-form-urlencoded'],
+    ['a type that only begins like it', 'application/jsonp'],
+    ['a type that only ends like it', 'text/application/json'],
+    ['another type of JSON', 'application/problem+json'],
+    ['text/json', 'text/json'],
+    ['two types', 'application/json, text/plain'],
+  ])('is refused when it is sent as %s', async (_what, contentType) => {
+    const failure = await failureOf(readDeclaredJsonBody(sentAs(contentType)));
+
+    expect(failure).toMatchObject(NOT_DECLARED);
+  });
+
+  test('is refused for its type although it holds JSON, and the error repeats none of it', async () => {
+    const failure = await failureOf(
+      readDeclaredJsonBody(sentAs('text/plain', '{"subject":"c0ffee00"}')),
+    );
+
+    expect(failure).toMatchObject(NOT_DECLARED);
+    expect(failure.message).not.toContain('c0ffee');
+  });
+
+  test('is refused for its type when it is no JSON either', async () => {
+    const failure = await failureOf(readDeclaredJsonBody(sentAs('text/plain', 'c0ffee00 is no JSON')));
+
+    expect(failure).toMatchObject(NOT_DECLARED);
+  });
+
+  test('is a validation error when it says that it is JSON and is none', async () => {
+    const failure = await failureOf(
+      readDeclaredJsonBody(sentAs('application/json', 'c0ffee00 is no JSON')),
+    );
+
+    expect(failure).toMatchObject({
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      details: [{ path: '', message: 'must be JSON' }],
+    });
+  });
+
+  test('is refused for its size first, whatever it says that it is', async () => {
+    const failure = await failureOf(
+      readDeclaredJsonBody(sentAs('text/plain', 'x'.repeat(BODY_LIMIT_BYTES + 1))),
+    );
+
+    expect(failure).toMatchObject({ status: 413, code: 'PAYLOAD_TOO_LARGE', details: [] });
+  });
+
+  test('is read to its end before it is refused for its type, so that the caller gets the answer (8.5)', async () => {
+    const piece = new TextEncoder().encode('{"subject":"Hello"}   ');
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled === 5) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(piece);
+      },
+    });
+    const request = new Request(URL_OF_AN_API_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body,
+      duplex: 'half',
+    } as RequestInit);
+
+    const failure = await failureOf(readDeclaredJsonBody(request));
+
+    expect(failure).toMatchObject(NOT_DECLARED);
+    expect(pulled).toBe(5);
+  });
+
+  test('may be exactly as large as the limit', async () => {
+    const text = `"${'a'.repeat(BODY_LIMIT_BYTES - 2)}"`;
+
+    expect(await readDeclaredJsonBody(sentAs('application/json', text))).toHaveLength(
+      BODY_LIMIT_BYTES - 2,
+    );
   });
 });

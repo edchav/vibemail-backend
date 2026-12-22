@@ -1,7 +1,8 @@
 /**
  * Reading a request body (CONTRACT.md 3.1, 3.5, 8.5). A handler takes a web-standard `Request`,
- * so the engine reads the body itself: the size limit and the answer to a body that is not JSON
- * are its own.
+ * so the engine reads the body itself: the size limit, the answer to a body that is not JSON
+ * and, on the endpoints that take a JWT, the answer to one that does not say it is JSON are
+ * its own.
  */
 import { ApiError } from './error';
 
@@ -58,13 +59,37 @@ async function readBytes(request: Request): Promise<Uint8Array> {
   return bytes;
 }
 
-/** The body as the JSON value it holds. Whether that value has the right shape is the caller's. */
-export async function readJsonBody(request: Request): Promise<unknown> {
-  const bytes = await readBytes(request);
+function parse(bytes: Uint8Array): unknown {
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     return JSON.parse(text) as unknown;
   } catch {
     throw notJson();
   }
+}
+
+/** The body as the JSON value it holds. Whether that value has the right shape is the caller's. */
+export async function readJsonBody(request: Request): Promise<unknown> {
+  return parse(await readBytes(request));
+}
+
+/** Whether the request says that its body is JSON. A parameter such as a charset may follow. */
+function declaresJson(request: Request): boolean {
+  const [mediaType] = (request.headers.get('content-type') ?? '').split(';');
+  return mediaType.trim().toLowerCase() === 'application/json';
+}
+
+/**
+ * The body of a request to an endpoint that takes a JWT: JSON that is sent as
+ * `application/json` (3.1). The body is read to its end before it is refused for its type as
+ * well, and one that is too large is refused for its size, whatever its type.
+ */
+export async function readDeclaredJsonBody(request: Request): Promise<unknown> {
+  const bytes = await readBytes(request);
+  if (!declaresJson(request)) {
+    throw new ApiError('VALIDATION_ERROR', 'The request body must be sent as application/json.', [
+      { path: '', message: 'must be sent as application/json' },
+    ]);
+  }
+  return parse(bytes);
 }
