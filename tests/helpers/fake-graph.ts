@@ -30,6 +30,13 @@ const BASE = `${GRAPH_ORIGIN}/v1.0`;
 /** The folder that every top-level folder has as its parent. It is in no listing itself. */
 export const ROOT_FOLDER_ID = 'root-folder-id';
 
+/**
+ * No test asks Graph this often. Code that does is going round in circles, and because the fake
+ * answers in the same turn, no timer would ever run: no time limit could end its test. Past this
+ * many requests the fake fails every request, which ends the circle and fails the test by name.
+ */
+export const MOST_REQUESTS = 2_000;
+
 /** Graph's own wording in an error. The engine must not repeat it (3.1). */
 export const GRAPH_ERROR_TEXT = 'These are the words of Microsoft Graph about what went wrong.';
 
@@ -863,6 +870,11 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
         body: typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined,
       };
       graph.requests.push(request);
+      if (graph.requests.length > MOST_REQUESTS) {
+        throw new Error(
+          `The faked Graph was asked more than ${MOST_REQUESTS} times: the code under test does not come to an end.`,
+        );
+      }
       waiting.splice(0).forEach((resolve) => resolve());
       inFlight += 1;
       graph.mostInFlight = Math.max(graph.mostInFlight, inFlight);

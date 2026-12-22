@@ -1,3 +1,5 @@
+import { GRAPH_ORIGIN, MOST_REQUESTS, createFakeGraph } from '../helpers/fake-graph';
+import { createFakeMicrosoft } from '../helpers/fake-microsoft';
 import { failureOf, throughTheWaits } from '../helpers/sync-world';
 
 // `throughTheWaits` is what a test under the faked clock waits with. While it could not give up,
@@ -142,5 +144,28 @@ describe('the waits of a test under the faked clock', () => {
     const failure = await failureOf(throughTheWaits(Promise.resolve('done')));
 
     expect(failure).toMatchObject({ message: NOT_FAKED });
+  });
+});
+
+// The faked Graph answers in the same turn, as often as it is asked. Code that asks it without
+// end therefore never lets a timer run, and the time limit of a test is a timer: such a test
+// would not fail, and the whole run would stand still. So the fake stops answering, which ends
+// the work with a failure, and the test fails under its own name.
+describe('the faked Graph, asked without end', () => {
+  test('fails every request past the most that a test asks for', async () => {
+    const graph = createFakeGraph(createFakeMicrosoft({ clientId: 'an-app', clientSecret: 'its-secret' }));
+    const ask = (): Promise<Response> => graph.fetch(`${GRAPH_ORIGIN}/v1.0/me/mailFolders/inbox`);
+
+    let answered = 0;
+    for (; answered < MOST_REQUESTS; answered += 1) {
+      // An answer, if only that the request carries no token.
+      if ((await ask()).status !== 401) {
+        break;
+      }
+    }
+
+    expect(answered).toBe(MOST_REQUESTS);
+    await expect(ask()).rejects.toThrow('does not come to an end');
+    await expect(ask()).rejects.toThrow('does not come to an end');
   });
 });
