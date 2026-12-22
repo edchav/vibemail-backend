@@ -14,10 +14,12 @@
  *   handshake, once for each of the two properties that hold it (4.8, 5.4);
  * - a second subscription for the same change types and resource is refused with 409 (5.4);
  * - a subscription that has run out no longer exists;
- * - a notification names the message by the form of id its subscription was created with (3.4).
+ * - a notification names the message by the form of id its subscription was created with (3.4);
+ * - a message is taken for delivery with `202` and an empty answer, so no id comes back (4.3);
+ * - a message that names no recipient is refused with 400.
  *
- * Where it is stricter than Graph, to make a missing header show: a body comes as HTML only
- * when the request asks for HTML.
+ * Where it is stricter than Graph, to make a mistake show: a body comes as HTML only when the
+ * request asks for HTML, and a message is taken only at `/me/sendMail` as the contract spells it.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -90,6 +92,14 @@ export interface FakeFolder {
   isHidden: boolean;
 }
 
+/** A message that Graph took for delivery (4.3). */
+export interface SentMail {
+  /** The message as the engine sent it, in Graph's JSON. */
+  message: Json;
+  /** Whether Outlook keeps a copy in Sent Items. Graph does, unless the request says no. */
+  savedToSentItems: boolean;
+}
+
 /** What an interceptor answers with. `undefined` lets the request through. */
 export type Interception =
   | { status: number; body: unknown; headers?: Record<string, string> }
@@ -105,6 +115,8 @@ export interface FakeGraph {
   links: Array<{ kind: 'next' | 'delta'; of: string; link: string }>;
   /** The most requests that were waiting for their answer at one moment. */
   mostInFlight: number;
+  /** Every message Graph has taken for delivery, in order (4.3). */
+  sent: SentMail[];
 
   // --- The user, in Outlook --------------------------------------------------------------------
 
@@ -179,6 +191,11 @@ export interface FakeGraph {
   /** The next request gets the start of an answer, and the rest of it never comes. */
   stallNext(): void;
   /**
+   * The next request is answered in the usual way, and the connection is lost before the end of
+   * the answer: its status has arrived, and its body cannot be read.
+   */
+  breakNext(): void;
+  /**
    * The next request waits until the returned function is called. It is answered then, by what
    * is queued at that moment or else in the usual way.
    */
@@ -214,6 +231,7 @@ type Queued =
   | { kind: 'failure'; error: Error }
   | { kind: 'silence' }
   | { kind: 'stall' }
+  | { kind: 'break' }
   | { kind: 'hold'; released: Promise<void> };
 
 type Entry = { id: string; removed: true } | { id: string; removed: false; json: Json };
@@ -783,6 +801,31 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
   const expiryInNotification = (subscription: FakeSubscription): string =>
     subscription.expirationDateTime.replace('Z', '+00:00');
 
+  /** `POST /me/sendMail`: Graph takes the message for delivery and answers with nothing (4.3). */
+  const sendMail = (request: GraphRequest): Response => {
+    const sendsJson = (request.headers['content-type'] ?? '').startsWith('application/json');
+    const { body } = request;
+    if (request.method !== 'POST' || !sendsJson || !isJson(body) || !isJson(body.message)) {
+      return badRequest();
+    }
+    const { message } = body;
+    const recipients = ['toRecipients', 'ccRecipients', 'bccRecipients'].flatMap((list) => {
+      const named: unknown = message[list];
+      return Array.isArray(named) ? (named as unknown[]) : [];
+    });
+    const hasAddress = (recipient: unknown): boolean =>
+      isJson(recipient) &&
+      isJson(recipient.emailAddress) &&
+      typeof recipient.emailAddress.address === 'string' &&
+      recipient.emailAddress.address !== '';
+    // A message for nobody is refused, and so is one that names somebody without an address.
+    if (recipients.length === 0 || !recipients.every(hasAddress)) {
+      return json(400, graphError('ErrorInvalidRecipients'));
+    }
+    graph.sent.push({ message, savedToSentItems: body.saveToSentItems !== false });
+    return json(202, undefined);
+  };
+
   const answer = (request: GraphRequest): Response | Promise<Response> => {
     const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1];
     const issued = microsoft.issued.some((tokens) => tokens.accessToken === token);
@@ -795,6 +838,9 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     const subscriptionId = subscriptionIn(request.path);
     if (subscriptionId !== null) {
       return answerForSubscriptions(request, subscriptionId);
+    }
+    if (request.path === '/v1.0/me/sendMail') {
+      return sendMail(request);
     }
     const target = route(request.path);
     if (target === null || request.method !== 'GET') {
@@ -845,6 +891,7 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     requests: [],
     links: [],
     mostInFlight: 0,
+    sent: [],
     maxPageSize: null,
     mailboxEnabled: true,
     refusesEveryToken: false,
@@ -909,6 +956,17 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
+        }
+        if (next?.kind === 'break') {
+          // Like the real fetch: Graph has done its part and the status is there, but to read
+          // the body fails.
+          const usual = await answer(request);
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.error(new TypeError('terminated'));
+            },
+          });
+          return new Response(body, { status: usual.status, headers: usual.headers });
         }
         if (next?.kind === 'response') {
           return json(next.status, next.body, next.headers);
@@ -1120,6 +1178,10 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
 
     stallNext() {
       queued.push({ kind: 'stall' });
+    },
+
+    breakNext() {
+      queued.push({ kind: 'break' });
     },
 
     holdNext() {

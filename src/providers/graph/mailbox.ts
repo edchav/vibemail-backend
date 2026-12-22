@@ -1,8 +1,8 @@
 /**
  * One account's mailbox at Microsoft Graph (CONTRACT.md 3.4, 7.6): so far, the five methods that
- * read and the four that keep the subscription (5.4). Graph is called from this file and from
- * nowhere else, and always with a token from the token layer. Graph's JSON and status codes end
- * here: what leaves is the engine's own shapes, or a ProviderError.
+ * read, the one that sends (4.3) and the four that keep the subscription (5.4). Graph is called
+ * from this file and from nowhere else, and always with a token from the token layer. Graph's
+ * JSON and status codes end here: what leaves is the engine's own shapes, or a ProviderError.
  */
 import { Client, ResponseType } from '@microsoft/microsoft-graph-client';
 
@@ -11,6 +11,7 @@ import type {
   ChangesPage,
   Mailbox,
   MailboxOptions,
+  OutgoingRecipient,
   ProviderErrorInfo,
   Watch,
 } from '../../types/provider';
@@ -25,8 +26,8 @@ import {
 } from './normalize';
 
 /**
- * The part of `Mailbox` that is built so far: the five methods that read, and the four that
- * keep the subscription.
+ * The part of `Mailbox` that is built so far: the five methods that read, the one that sends,
+ * and the four that keep the subscription.
  */
 export type GraphMailbox = Pick<
   Mailbox,
@@ -35,6 +36,7 @@ export type GraphMailbox = Pick<
   | 'listMessages'
   | 'listMessageChanges'
   | 'getMessage'
+  | 'sendMessage'
   | 'createWatch'
   | 'renewWatch'
   | 'listWatches'
@@ -99,6 +101,8 @@ const WATCH_LIFETIME_MS = 6 * 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const REQUESTS_IN_FLIGHT = 4;
 const BACKGROUND_TRIES = 3;
+// A send is tried once, whoever asks for it: a second try could deliver the message twice (4.3).
+const SEND_TRIES = 1;
 // Before the second try and before the third, unless Graph names a time itself.
 const WAITS_MS = [1_000, 2_000];
 // A Retry-After beyond this is not waited for: the call fails, and later work takes it up.
@@ -123,8 +127,15 @@ interface Answer {
 
 type Query = Record<string, string | number>;
 
-/** What a request changes at Graph. A request without one is a GET. */
-type Change = { method: 'POST' | 'PATCH'; body: Record<string, unknown> } | { method: 'DELETE' };
+/**
+ * What a request changes at Graph. A request without one is a GET. With `statusOnly`, the
+ * status is the whole answer: once it says that Graph did what was asked, the body is not
+ * waited for.
+ */
+type Change = (
+  | { method: 'POST' | 'PATCH'; body: Record<string, unknown> }
+  | { method: 'DELETE' }
+) & { statusOnly?: true };
 
 const isGraphLink = (value: unknown): value is string =>
   typeof value === 'string' && value.startsWith(GRAPH);
@@ -211,6 +222,14 @@ function waitOf(retryAfter: string | null): number | null {
 }
 
 const sixDaysFromNow = (): string => new Date(Date.now() + WATCH_LIFETIME_MS).toISOString();
+
+/**
+ * A recipient as Graph takes one (4.3). One without a name is sent without one: JSON has no
+ * place for a property that is undefined.
+ */
+const recipientFor = ({ address, name }: OutgoingRecipient): Record<string, unknown> => ({
+  emailAddress: { address, name },
+});
 
 const sleep = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => {
@@ -331,12 +350,18 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
         if (!(response instanceof Response)) {
           throw new Error('The Graph client returned no response.');
         }
-        const text = await response.text();
         let body: unknown;
-        try {
-          body = JSON.parse(text);
-        } catch {
-          body = undefined;
+        if (change?.statusOnly === true && response.ok) {
+          // The status has said it all, so the rest of the answer is let go and not read. If
+          // it broke off or stalled, what Graph has done would be reported as not done.
+          response.body?.cancel().catch(() => undefined);
+        } else {
+          const text = await response.text();
+          try {
+            body = JSON.parse(text);
+          } catch {
+            body = undefined;
+          }
         }
         const error = isRecord(body) && isRecord(body.error) ? body.error : {};
         return {
@@ -359,13 +384,15 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
 
   /**
    * One call to Graph under the rules of 3.3 and 3.4. A token that Graph refuses is renewed
-   * once, and the request repeated once. Background work tries a call up to 3 times.
+   * once, and the request repeated once. Background work tries a call up to 3 times, unless
+   * `most` allows fewer.
    */
   const call = async (
     url: string,
     query: Query | null,
     prefer: string | null,
     change?: Change,
+    most: number = tries,
   ): Promise<Answer> => {
     let refused = false;
     let renew = false;
@@ -408,7 +435,7 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
         failure = error;
       }
       const wait = asked ?? WAITS_MS[attempts - 1];
-      if (attempts >= tries || wait > LONGEST_WAIT_MS) {
+      if (attempts >= most || wait > LONGEST_WAIT_MS) {
         throw failure;
       }
       if (wait > 0) {
@@ -528,6 +555,32 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
         throw unusable(answer);
       }
       return { status: 'found', message };
+    },
+
+    async sendMessage(message) {
+      const change: Change = {
+        method: 'POST',
+        body: {
+          message: {
+            subject: message.subject,
+            body: { contentType: message.body.contentType, content: message.body.content },
+            toRecipients: message.toRecipients.map(recipientFor),
+            ccRecipients: message.ccRecipients.map(recipientFor),
+            bccRecipients: message.bccRecipients.map(recipientFor),
+          },
+          saveToSentItems: true,
+        },
+        // Graph has taken the message once it answers with a 2xx, and it sends nothing more.
+        statusOnly: true,
+      };
+      // No form of ids is asked for: Graph answers a send with nothing (4.3). The request that
+      // follows a refused token is still made: Graph did not take the first one.
+      const answer = await call('/me/sendMail', null, null, change, SEND_TRIES);
+      // Graph documents 202. Any other 2xx says the same, that the message was taken, and
+      // calling that a failure would invite a second send.
+      if (answer.status < 200 || answer.status >= 300) {
+        throw failureOf(answer);
+      }
     },
 
     async createWatch({ secret }) {
