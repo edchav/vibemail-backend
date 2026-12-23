@@ -23,13 +23,15 @@ import type { MessageStore } from '../db/messages';
 import { isSubscriptionId, SUBSCRIPTIONS_PER_CALL } from '../db/sync-states';
 import type { StoredSubscription, SyncStateStore } from '../db/sync-states';
 import type { WebhookDeliveryStore } from '../db/webhook-deliveries';
+import { afterTheAnswer } from '../middleware/background';
 import { readJsonBody } from '../middleware/body';
-import { ApiError, withErrors } from '../middleware/error';
+import { ApiError, noSuchRoute, withErrors } from '../middleware/error';
 import type { Handler } from '../middleware/error';
 import { consoleLog, failureFields } from '../middleware/log';
 import type { Log } from '../middleware/log';
 import { createSync } from '../sync';
 import type { Notifications, SyncFailure, SyncMailbox } from '../sync';
+import { logSyncFailure } from '../sync/report';
 
 export interface GraphWebhookOptions {
   /** Read for one thing: an account that needs a new sign-in cannot be synced (5.8). */
@@ -149,22 +151,6 @@ const nothingYet = (): Sorted => ({
   ignoredName: null,
 });
 
-/**
- * Runs the work in a later turn of the event loop, so that no part of it begins before the
- * handler has returned its answer. The promise never rejects: nothing that happens after the
- * answer may end the function, or change what was answered.
- */
-function afterTheAnswer(work: () => Promise<unknown>): Promise<void> {
-  return new Promise<void>((resolve) => {
-    setImmediate(() => {
-      work().then(
-        () => resolve(),
-        () => resolve(),
-      );
-    });
-  });
-}
-
 export function createGraphWebhook(options: GraphWebhookOptions): Handler {
   const log = options.log ?? consoleLog;
 
@@ -219,14 +205,8 @@ export function createGraphWebhook(options: GraphWebhookOptions): Handler {
     }
   }
 
-  const logFailure = (event: string, accountId: string, failure: SyncFailure): void => {
-    log('warn', event, {
-      accountId,
-      step: failure.step,
-      ...(failure.folderId === null ? {} : { folderId: failure.folderId }),
-      ...failureFields(failure.error),
-    });
-  };
+  const logFailure = (event: string, accountId: string, failure: SyncFailure): void =>
+    logSyncFailure(log, event, accountId, failure);
 
   /**
    * Step 5 of 4.8 for one account: one unit of work (3.3). It never rejects. When something
@@ -265,7 +245,7 @@ export function createGraphWebhook(options: GraphWebhookOptions): Handler {
   // of a delivery is checked by its `clientState` instead (4.8, step 2).
   async function receiveDelivery(request: Request): Promise<Response> {
     if (request.method !== 'POST') {
-      throw new ApiError('NOT_FOUND', 'No such route.');
+      throw noSuchRoute();
     }
 
     // The validation handshake: the token goes back as it came, as plain text. Graph waits 10

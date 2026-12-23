@@ -366,9 +366,12 @@ describe('the timers that the engine makes (5.10)', () => {
     // The timer of `sleep`, the time limit of one try of a request to Graph, and the wait
     // between two tries, which is the one call of `sleep` (3.4).
     'src/providers/graph/mailbox.ts': ['setTimeout', 'setTimeout', 'sleep('],
-    // `afterTheAnswer` starts the work that follows the webhook's answer in a later turn of the
-    // event loop (4.8): its declaration, its timer and its one call.
-    'src/webhook/graph.ts': ['afterTheAnswer(', 'setImmediate', 'afterTheAnswer('],
+    // `afterTheAnswer` starts the work that follows an answer in a later turn of the event loop
+    // (8.5): its declaration and its timer.
+    'src/middleware/background.ts': ['afterTheAnswer(', 'setImmediate'],
+    // Its one call: the webhook starts the work of a delivery that it has accepted (4.8). It
+    // runs once, for the request that started it.
+    'src/webhook/graph.ts': ['afterTheAnswer('],
   };
 
   /**
