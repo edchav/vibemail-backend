@@ -117,6 +117,16 @@ describe('what the log holds of a failure', () => {
     expect(failureFields(thrown)).toEqual({ failure: 'Error' });
   });
 
+  test('an Error that a library gave a name of its own: the name alone, and none of its words', () => {
+    // The Graph client makes its errors so: `new Error()`, and a name written to it afterwards.
+    const thrown = new Error('Key (client_state_hash)=(c0ffee00) already exists.');
+    thrown.name = 'InvalidMiddlewareChain';
+
+    // Its class is that of the engine's own errors, and its words are not the engine's.
+    expect(Object.getPrototypeOf(thrown)).toBe(Error.prototype);
+    expect(failureFields(thrown)).toEqual({ failure: 'InvalidMiddlewareChain' });
+  });
+
   test.each([
     ['a string', 'a client state that must not be repeated'],
     ['an object', { clientState: 'a client state that must not be repeated' }],
