@@ -369,8 +369,10 @@ describe('the timers that the engine makes (5.10)', () => {
     // `afterTheAnswer` starts the work that follows an answer in a later turn of the event loop
     // (8.5): its declaration and its timer.
     'src/middleware/background.ts': ['afterTheAnswer(', 'setImmediate'],
-    // Its one call: the webhook starts the work of a delivery that it has accepted (4.8). It
-    // runs once, for the request that started it.
+    // Its two calls. The callback starts the catch-up that a sign-in has requested (4.1, step
+    // 10), and the webhook the work of a delivery that it has accepted (4.8). Each runs once,
+    // for the request that started it.
+    'src/auth/callback.ts': ['afterTheAnswer('],
     'src/webhook/graph.ts': ['afterTheAnswer('],
   };
 
