@@ -51,6 +51,22 @@ export interface StoredFolder extends TreeFolder {
   lastDeltaAt: string | null;
 }
 
+/** The most folders one page of the folder list holds (4.7). */
+export const FOLDERS_PER_PAGE = 100;
+
+export interface FolderPageRequest {
+  /** The id of the last folder of the page before, or null for the first page. */
+  afterId: string | null;
+  /** The most folders the page holds: 1 to 100. */
+  limit: number;
+}
+
+export interface FolderPage {
+  folders: StoredFolder[];
+  /** Whether a folder comes after the last one of this page. */
+  more: boolean;
+}
+
 /** The result of one folder round (5.5). */
 export interface FolderTree {
   /** The link the round read before it asked Graph for changes. Null when there was none. */
@@ -68,6 +84,15 @@ export interface FolderStore {
 
   /** Null when the account has no folder with this id. */
   get(accountId: string, folderId: string): Promise<StoredFolder | null>;
+
+  /**
+   * One page of the folder list (4.7): the account's synced folders in the order of their ids,
+   * from the folder that comes after `afterId` on.
+   *
+   * On Supabase this is one `select` with `account_id` in its filter (6.7) and one row more
+   * than `limit`, which tells whether more follow. It rejects a `limit` outside 1 to 100.
+   */
+  pageSynced(accountId: string, request: FolderPageRequest): Promise<FolderPage>;
 
   /**
    * Stores a whole tree in one transaction, with its root and its link. Folders that are not

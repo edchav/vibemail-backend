@@ -4,10 +4,31 @@
  * reach across the three tables, so the stores have to share their rows. The rows have the
  * shape of the tables, and the rules are those of the versions on Supabase.
  */
-import type { Message } from '../types/message';
-import type { FolderRow, FolderStore, FolderTree, StoredFolder } from './folders';
-import { MESSAGES_PER_CALL, messageColumns } from './messages';
-import type { MessageRow, MessageStore, MirroredMessage } from './messages';
+import type { Message, MessageSummary } from '../types/message';
+import { FOLDERS_PER_PAGE } from './folders';
+import type {
+  FolderPage,
+  FolderPageRequest,
+  FolderRow,
+  FolderStore,
+  FolderTree,
+  StoredFolder,
+} from './folders';
+import {
+  MESSAGES_PER_CALL,
+  MESSAGES_PER_PAGE,
+  messageColumns,
+  messageOfColumns,
+  summaryOfColumns,
+} from './messages';
+import type {
+  MessagePage,
+  MessagePageRequest,
+  MessagePosition,
+  MessageRow,
+  MessageStore,
+  MirroredMessage,
+} from './messages';
 import {
   CATCH_UP_CLAIM_MS,
   isSubscriptionId,
@@ -43,6 +64,23 @@ const notLaterThan = (first: string, second: string): boolean =>
 // The database orders ids as text, byte by byte, and so does this (6.7).
 const byId = (first: { id: string }, second: { id: string }): number =>
   first.id < second.id ? -1 : first.id > second.id ? 1 : 0;
+
+// The order of the message list (4.2): the newest first, and among the messages of one moment
+// the higher id first.
+const newestFirst = (first: MessageRow, second: MessageRow): number => {
+  const later = Date.parse(second.received_date_time) - Date.parse(first.received_date_time);
+  return later !== 0 ? later : byId(second, first);
+};
+
+/** Whether the row comes after the place in the message list. */
+const comesAfter = (row: MessageRow, place: MessagePosition): boolean => {
+  const received = Date.parse(row.received_date_time);
+  const of = Date.parse(place.receivedDateTime);
+  return received < of || (received === of && row.id < place.id);
+};
+
+const isPageSize = (limit: number, most: number): boolean =>
+  Number.isInteger(limit) && limit >= 1 && limit <= most;
 
 const storedFolder = (row: FolderRow): StoredFolder => ({
   id: row.id,
@@ -294,6 +332,20 @@ export function createInMemoryMirror(): InMemoryMirror {
         return row === undefined ? null : storedFolder(row);
       },
 
+      async pageSynced(accountId: string, request: FolderPageRequest): Promise<FolderPage> {
+        if (!isPageSize(request.limit, FOLDERS_PER_PAGE)) {
+          throw new Error(`A page of the folder list holds 1 to ${FOLDERS_PER_PAGE} folders.`);
+        }
+        const { afterId, limit } = request;
+        const listed = [...foldersOf(accountId).values()]
+          .filter((row) => row.synced && (afterId === null || row.id > afterId))
+          .sort(byId);
+        return {
+          folders: listed.slice(0, limit).map((row) => storedFolder(row)),
+          more: listed.length > limit,
+        };
+      },
+
       // `store_folder_tree` (6.8).
       async storeTree(accountId: string, tree: FolderTree): Promise<boolean> {
         const state = syncStates.get(accountId);
@@ -448,6 +500,42 @@ export function createInMemoryMirror(): InMemoryMirror {
             isRead: row.is_read,
             lastModifiedDateTime: row.last_modified_date_time,
           }));
+      },
+
+      async page(accountId: string, request: MessagePageRequest): Promise<MessagePage> {
+        if (!isPageSize(request.limit, MESSAGES_PER_PAGE)) {
+          throw new Error(`A page of the message list holds 1 to ${MESSAGES_PER_PAGE} messages.`);
+        }
+        const { folderId, after, limit } = request;
+        const listed = [...messagesOf(accountId).values()]
+          .filter((row) => folderId === null || row.parent_folder_id === folderId)
+          .filter((row) => after === null || comesAfter(row, after))
+          .sort(newestFirst);
+        return {
+          messages: listed.slice(0, limit).map((row) => summaryOfColumns(row)),
+          more: listed.length > limit,
+        };
+      },
+
+      async get(accountId: string, messageId: string): Promise<Message | null> {
+        const row = messagesOf(accountId).get(messageId);
+        return row === undefined ? null : messageOfColumns(row);
+      },
+
+      async setRead(
+        accountId: string,
+        messageId: string,
+        confirmed: { isRead: boolean; requestedAt: string },
+      ): Promise<MessageSummary | null> {
+        const row = messagesOf(accountId).get(messageId);
+        if (row === undefined) {
+          return null;
+        }
+        if (notLaterThan(row.fetched_at, confirmed.requestedAt)) {
+          row.is_read = confirmed.isRead;
+          row.fetched_at = confirmed.requestedAt;
+        }
+        return summaryOfColumns(row);
       },
 
       rows(): MessageRow[] {

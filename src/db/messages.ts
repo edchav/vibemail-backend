@@ -1,6 +1,6 @@
 /**
- * The message store: the part of the `messages` table that the sync uses (CONTRACT.md 6.1).
- * The reads behind the API come with the endpoints that need them.
+ * The message store: the `messages` table (CONTRACT.md 6.1), as the sync writes it and as the
+ * API reads it.
  *
  * Server code reaches the table only through this interface (7.2). The in-memory version is in
  * `mirror.memory.ts`. The version on Supabase comes with the table, and has to pass the same
@@ -8,10 +8,11 @@
  *
  * Every write follows the write rule (5.12), and the condition is part of the write itself:
  * `upsert` is the SQL function `upsert_messages`, `replaceFolder` is `replace_folder_messages`
- * (6.8), and `remove` is one `delete` that compares `fetched_at`. Every method works on one
- * account only.
+ * (6.8), `remove` is one `delete` that compares `fetched_at`, and `setRead` is one `update`
+ * that does. Every method works on one account only. Every time is ISO 8601 in UTC and ends
+ * in `Z`.
  */
-import type { Message, Recipient } from '../types/message';
+import type { Message, MessageSummary, Recipient } from '../types/message';
 
 /** One row of `messages`. Written by hand until the generated types arrive (7.2). */
 export interface MessageRow {
@@ -85,11 +86,78 @@ export function messageColumns(message: Message): MessageColumns {
   };
 }
 
+/** The columns of a message without its body: what the message list reads (4.2). */
+export type SummaryColumns = Omit<MessageColumns, 'body_content_type' | 'body_content'>;
+
+/**
+ * Turns the columns of a row into a message of the list (6.3). Nothing in the result is shared
+ * with the row.
+ */
+export function summaryOfColumns(row: SummaryColumns): MessageSummary {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    internetMessageId: row.internet_message_id,
+    parentFolderId: row.parent_folder_id,
+    subject: row.subject,
+    bodyPreview: row.body_preview,
+    from: row.from_recipient === null ? null : copyOf(row.from_recipient),
+    sender: row.sender === null ? null : copyOf(row.sender),
+    toRecipients: row.to_recipients.map(copyOf),
+    ccRecipients: row.cc_recipients.map(copyOf),
+    bccRecipients: row.bcc_recipients.map(copyOf),
+    replyTo: row.reply_to.map(copyOf),
+    receivedDateTime: row.received_date_time,
+    sentDateTime: row.sent_date_time,
+    lastModifiedDateTime: row.last_modified_date_time,
+    isRead: row.is_read,
+    hasAttachments: row.has_attachments,
+    importance: row.importance,
+    inferenceClassification: row.inference_classification,
+    flagStatus: row.flag_status,
+    categories: [...row.categories],
+    webLink: row.web_link,
+    fetchedAt: row.fetched_at,
+  };
+}
+
+/** Turns the columns of a row into the whole message (6.3). */
+export function messageOfColumns(row: MessageColumns): Message {
+  return {
+    ...summaryOfColumns(row),
+    body: { contentType: row.body_content_type, content: row.body_content },
+  };
+}
+
 /** What a folder setup compares with Graph's baseline (5.6, step 2). */
 export interface MirroredMessage {
   id: string;
   isRead: boolean;
   lastModifiedDateTime: string;
+}
+
+/** The most messages one page of the message list holds (4.2). */
+export const MESSAGES_PER_PAGE = 50;
+
+/** The place of one message in the message list (4.2). */
+export interface MessagePosition {
+  receivedDateTime: string;
+  id: string;
+}
+
+export interface MessagePageRequest {
+  /** One folder of the account, or null for all of them. */
+  folderId: string | null;
+  /** The place of the last message of the page before, or null for the first page. */
+  after: MessagePosition | null;
+  /** The most messages the page holds: 1 to 50. */
+  limit: number;
+}
+
+export interface MessagePage {
+  messages: MessageSummary[];
+  /** Whether a message comes after the last one of this page. */
+  more: boolean;
 }
 
 export interface MessageStore {
@@ -123,4 +191,37 @@ export interface MessageStore {
 
   /** Every message the mirror holds in one folder, ordered by id. */
   listFolder(accountId: string, folderId: string): Promise<MirroredMessage[]>;
+
+  /**
+   * One page of the message list (4.2): the account's messages without their bodies, by
+   * `received_date_time` descending and then by `id` descending, from the message that comes
+   * after the given place on. A place is compared as a moment and an id, and it need not be
+   * that of a message the mirror still holds. The mirror holds the messages of synced folders
+   * only (5.1), so no folder has to be left out.
+   *
+   * On Supabase this is one `select` that names the columns of the list, so that no body is
+   * read, with `account_id` in its filter (6.7) and one row more than `limit`, which tells
+   * whether more follow. The place goes into an `or` filter, in which the id has to be quoted:
+   * an id may hold any character. It rejects a `limit` outside 1 to 50.
+   */
+  page(accountId: string, request: MessagePageRequest): Promise<MessagePage>;
+
+  /** One message with its body (4.6). Null when the mirror does not hold it. */
+  get(accountId: string, messageId: string): Promise<Message | null>;
+
+  /**
+   * Writes a read state that the provider has confirmed (4.4): sets `is_read`, and sets
+   * `fetched_at` to the moment the engine sent its request, unless the row's copy was requested
+   * later than that (5.12). Every other column stays as it is, `last_modified_date_time`
+   * included. It returns the row as it is stored afterwards, without its body, whether or not
+   * it was written. Null when the mirror does not hold the message: this never creates a row.
+   *
+   * On Supabase the write is one `update` that compares `fetched_at` in its filter (6.7). When
+   * it changed no row, the row is read once more, to tell a later copy from a missing message.
+   */
+  setRead(
+    accountId: string,
+    messageId: string,
+    confirmed: { isRead: boolean; requestedAt: string },
+  ): Promise<MessageSummary | null>;
 }

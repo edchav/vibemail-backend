@@ -9,15 +9,17 @@
  */
 import { randomUUID } from 'node:crypto';
 
+import { FOLDERS_PER_PAGE } from '../../src/db/folders';
 import type { FolderStore, FolderTree, TreeFolder } from '../../src/db/folders';
-import type { MessageStore } from '../../src/db/messages';
+import { MESSAGES_PER_PAGE } from '../../src/db/messages';
+import type { MessagePosition, MessageStore } from '../../src/db/messages';
 import {
   isSubscriptionId,
   SUBSCRIPTION_ID_MAX_LENGTH,
   SUBSCRIPTIONS_PER_CALL,
 } from '../../src/db/sync-states';
 import type { NewSubscription, SyncStateStore } from '../../src/db/sync-states';
-import type { Message } from '../../src/types/message';
+import type { Message, MessageSummary } from '../../src/types/message';
 
 export interface MirrorStores {
   syncStates: SyncStateStore;
@@ -1364,6 +1366,504 @@ export function describeMirrorStores(
           { id: 'shared-id', isRead: false },
         ]);
         expect((await stores.folders.get(second, 'inbox'))?.syncedFrom).toBeNull();
+      });
+    });
+
+    describe('the reads behind the API', () => {
+      const FIRST_MAIL = Date.parse('2026-12-20T08:00:00Z');
+
+      /** A moment as Graph writes one, so many minutes after the first: a later one is newer. */
+      const received = (minutes: number): string =>
+        new Date(FIRST_MAIL + minutes * MINUTE).toISOString().replace('.000Z', 'Z');
+
+      const mail = (id: string, minutes: number, changes: Partial<Message> = {}): Message =>
+        message(id, { receivedDateTime: received(minutes), ...changes });
+
+      /** The message as the list returns it: every field but the body (4.2). */
+      const summaryOf = ({ body, ...summary }: Message): MessageSummary => {
+        void body;
+        return summary;
+      };
+
+      /** With its times as instants: a database may spell a moment in another way. */
+      const withInstants = <T extends MessageSummary>(
+        value: T,
+      ): Omit<T, 'receivedDateTime' | 'sentDateTime' | 'lastModifiedDateTime' | 'fetchedAt'> &
+        Record<
+          'receivedDateTime' | 'sentDateTime' | 'lastModifiedDateTime' | 'fetchedAt',
+          number | null
+        > => ({
+        ...value,
+        receivedDateTime: instant(value.receivedDateTime),
+        sentDateTime: instant(value.sentDateTime),
+        lastModifiedDateTime: instant(value.lastModifiedDateTime),
+        fetchedAt: instant(value.fetchedAt),
+      });
+
+      // More pages than any list of these tests has.
+      const MOST_PAGES = 50;
+
+      /** The ids on every page of the list, from the newest message on. */
+      const pagesOf = async (
+        accountId: string,
+        limit: number,
+        folderId: string | null = null,
+      ): Promise<string[][]> => {
+        const pages: string[][] = [];
+        let after: MessagePosition | null = null;
+        // A list whose position leads to nothing new has no end. The test then fails, and does
+        // not hang: a store in memory answers without a wait, so no time limit would end it.
+        while (pages.length < MOST_PAGES) {
+          const page = await stores.messages.page(accountId, { folderId, after, limit });
+          pages.push(page.messages.map((one) => one.id));
+          const last = page.messages[page.messages.length - 1];
+          if (!page.more || last === undefined) {
+            return pages;
+          }
+          after = { receivedDateTime: last.receivedDateTime, id: last.id };
+        }
+        throw new Error(`The list has not ended after ${MOST_PAGES} pages.`);
+      };
+
+      describe('a page of the message list (4.2)', () => {
+        test('holds the newest messages first, and says that more follow', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('a', 1), mail('b', 3), mail('c', 2)]);
+
+          const page = await stores.messages.page(accountId, {
+            folderId: null,
+            after: null,
+            limit: 2,
+          });
+
+          expect(page.messages.map((one) => one.id)).toEqual(['b', 'c']);
+          expect(page.more).toBe(true);
+        });
+
+        test('says that nothing follows the page that ends the list, even a full one', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('a', 1), mail('b', 3), mail('c', 2)]);
+
+          const page = await stores.messages.page(accountId, {
+            folderId: null,
+            after: null,
+            limit: 3,
+          });
+
+          expect(page.messages.map((one) => one.id)).toEqual(['b', 'c', 'a']);
+          expect(page.more).toBe(false);
+        });
+
+        test('is empty for an account without messages', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+
+          expect(
+            await stores.messages.page(accountId, { folderId: null, after: null, limit: 20 }),
+          ).toEqual({ messages: [], more: false });
+        });
+
+        test('puts messages of one moment in the order of their ids, the higher id first', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('m-1', 5),
+            mail('m-3', 5),
+            mail('older', 4),
+            mail('m-2', 5),
+          ]);
+
+          expect(await pagesOf(accountId, 10)).toEqual([['m-3', 'm-2', 'm-1', 'older']]);
+        });
+
+        test('compares ids byte by byte, as the database does (6.7)', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('B', 5), mail('a', 5), mail('C', 5)]);
+
+          // A capital letter comes before every small one, so `a` is the highest of the three.
+          expect(await pagesOf(accountId, 10)).toEqual([['a', 'C', 'B']]);
+        });
+
+        test('pages that follow one another hold every message exactly once', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('g', 1),
+            mail('f', 2),
+            mail('e', 2),
+            mail('d', 2),
+            mail('c', 3),
+            mail('b', 4),
+            mail('a', 4),
+          ]);
+
+          // Two pages end between messages of one moment.
+          expect(await pagesOf(accountId, 2)).toEqual([['b', 'a'], ['c', 'f'], ['e', 'd'], ['g']]);
+          expect(await pagesOf(accountId, 3)).toEqual([['b', 'a', 'c'], ['f', 'e', 'd'], ['g']]);
+        });
+
+        test('a message that arrives between two pages is on neither, and none is repeated or left out (C-6)', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('m1', 1),
+            mail('m2', 2),
+            mail('m3', 3),
+            mail('m4', 4),
+          ]);
+          const first = await stores.messages.page(accountId, {
+            folderId: null,
+            after: null,
+            limit: 2,
+          });
+          await stores.messages.upsert(accountId, [mail('m5', 5)]);
+
+          const second = await stores.messages.page(accountId, {
+            folderId: null,
+            after: { receivedDateTime: received(3), id: 'm3' },
+            limit: 2,
+          });
+
+          expect(first.messages.map((one) => one.id)).toEqual(['m4', 'm3']);
+          expect(second.messages.map((one) => one.id)).toEqual(['m2', 'm1']);
+          expect(second.more).toBe(false);
+        });
+
+        test('takes the position as a moment, however it is spelled', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('m1', 1), mail('m2', 2), mail('m3', 3)]);
+
+          const page = await stores.messages.page(accountId, {
+            folderId: null,
+            after: { receivedDateTime: received(3).replace('Z', '.000Z'), id: 'm3' },
+            limit: 10,
+          });
+
+          expect(page.messages.map((one) => one.id)).toEqual(['m2', 'm1']);
+        });
+
+        // A moment has more than one spelling, and the order of two spellings as texts is not
+        // the order of their moments: `…:00Z` comes after `…:00.500Z` as a text, and before it
+        // as a moment. The next two tests name ids alone, so that they hold on a column of
+        // moments as well, which spells them in its own way.
+        test('a message of the very moment of the position follows it when its id is lower, however the position is spelled', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('m1', 1),
+            mail('m2', 2),
+            mail('a3', 3),
+            mail('m3', 3),
+          ]);
+
+          const page = await stores.messages.page(accountId, {
+            folderId: null,
+            after: { receivedDateTime: received(3).replace('Z', '.000Z'), id: 'm3' },
+            limit: 10,
+          });
+
+          expect(page.messages.map((one) => one.id)).toEqual(['a3', 'm2', 'm1']);
+        });
+
+        test('orders the messages by their moments, and not by the spelling of them', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('whole-second', 3),
+            mail('half-later', 3, { receivedDateTime: received(3).replace('Z', '.500Z') }),
+            mail('older', 2),
+          ]);
+
+          expect(await pagesOf(accountId, 10)).toEqual([['half-later', 'whole-second', 'older']]);
+          expect(await pagesOf(accountId, 1)).toEqual([['half-later'], ['whole-second'], ['older']]);
+        });
+
+        test('holds the messages of one folder when a folder is named', async () => {
+          const accountId = await accountWith([folder('inbox'), folder('projects')]);
+          await stores.messages.upsert(accountId, [
+            mail('in-1', 1),
+            mail('p-1', 2, { parentFolderId: 'projects' }),
+            mail('in-2', 3),
+            mail('p-2', 4, { parentFolderId: 'projects' }),
+            mail('p-3', 5, { parentFolderId: 'projects' }),
+          ]);
+
+          expect(await pagesOf(accountId, 2, 'projects')).toEqual([['p-3', 'p-2'], ['p-1']]);
+          expect(await pagesOf(accountId, 10, 'inbox')).toEqual([['in-2', 'in-1']]);
+          expect(await pagesOf(accountId, 10, 'no-such-folder')).toEqual([[]]);
+        });
+
+        test('a message of the list has every field of the message but its body', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          const written = mail('whole', 1, {
+            isRead: true,
+            hasAttachments: true,
+            importance: 'high',
+            inferenceClassification: 'other',
+            flagStatus: 'flagged',
+            categories: ['Red category', 'Blue category'],
+            ccRecipients: [{ name: null, address: 'copy@example.com' }],
+            bccRecipients: [{ name: 'Hidden One', address: 'hidden@example.com' }],
+            replyTo: [{ name: 'Answers', address: 'answers@example.com' }],
+          });
+          await stores.messages.upsert(accountId, [written]);
+
+          const page = await stores.messages.page(accountId, {
+            folderId: null,
+            after: null,
+            limit: 20,
+          });
+
+          expect(page.messages.map(withInstants)).toEqual([withInstants(summaryOf(written))]);
+          expect(page.messages[0]).not.toHaveProperty('body');
+        });
+
+        test('never holds a message of another account', async () => {
+          const first = await accountWith([folder('inbox')]);
+          const second = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(first, [mail('only-first', 1)]);
+          await stores.messages.upsert(second, [mail('only-second', 2), mail('shared-id', 3)]);
+          await stores.messages.upsert(first, [mail('shared-id', 3, { subject: 'Of the first' })]);
+
+          expect(await pagesOf(first, 10)).toEqual([['shared-id', 'only-first']]);
+          const page = await stores.messages.page(first, {
+            folderId: null,
+            after: null,
+            limit: 10,
+          });
+          expect(page.messages[0]?.subject).toBe('Of the first');
+        });
+
+        test.each([0, -1, 1.5, MESSAGES_PER_PAGE + 1, Number.NaN])(
+          'refuses %p as the size of a page: it takes 1 to 50 messages',
+          async (limit) => {
+            const accountId = await accountWith([folder('inbox')]);
+
+            await expect(
+              stores.messages.page(accountId, { folderId: null, after: null, limit }),
+            ).rejects.toThrow();
+          },
+        );
+      });
+
+      describe('one message (4.6)', () => {
+        test('is returned with its body', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          const written = mail('whole', 1, {
+            body: { contentType: 'text', content: 'Plain words.' },
+            categories: ['Red category'],
+          });
+          await stores.messages.upsert(accountId, [written, mail('another', 2)]);
+
+          const found = await stores.messages.get(accountId, 'whole');
+
+          expect(found === null ? null : withInstants(found)).toEqual(withInstants(written));
+        });
+
+        test('is null when the mirror does not hold it', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('held', 1)]);
+
+          expect(await stores.messages.get(accountId, 'not-held')).toBeNull();
+        });
+
+        test('is null for the message of another account', async () => {
+          const first = await accountWith([folder('inbox')]);
+          const second = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(second, [mail('only-second', 1)]);
+
+          expect(await stores.messages.get(first, 'only-second')).toBeNull();
+        });
+      });
+
+      describe('writing the read state of a message (4.4, 5.12)', () => {
+        test('writes isRead as the copy of the moment of the request, and leaves the rest alone', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          const written = mail('m', 1, { isRead: false, fetchedAt: at(0) });
+          await stores.messages.upsert(accountId, [written]);
+
+          const stored = await stores.messages.setRead(accountId, 'm', {
+            isRead: true,
+            requestedAt: at(5_000),
+          });
+
+          const expected = withInstants({
+            ...summaryOf(written),
+            isRead: true,
+            fetchedAt: at(5_000),
+          });
+          expect(stored === null ? null : withInstants(stored)).toEqual(expected);
+          const held = await stores.messages.get(accountId, 'm');
+          expect(held === null ? null : withInstants(held)).toEqual({
+            ...expected,
+            body: written.body,
+          });
+        });
+
+        test('writes false as it writes true', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('m', 1, { isRead: true })]);
+
+          const stored = await stores.messages.setRead(accountId, 'm', {
+            isRead: false,
+            requestedAt: at(5_000),
+          });
+
+          expect(stored?.isRead).toBe(false);
+          expect((await stores.messages.get(accountId, 'm'))?.isRead).toBe(false);
+        });
+
+        test('writes when the row was requested at the very moment of this request', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('m', 1, { fetchedAt: at(5_000) })]);
+
+          const stored = await stores.messages.setRead(accountId, 'm', {
+            isRead: true,
+            requestedAt: at(5_000),
+          });
+
+          expect(stored?.isRead).toBe(true);
+        });
+
+        test('leaves a row alone whose copy was requested later, and returns that row', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [
+            mail('m', 1, { isRead: false, fetchedAt: at(10_000) }),
+          ]);
+
+          const stored = await stores.messages.setRead(accountId, 'm', {
+            isRead: true,
+            requestedAt: at(5_000),
+          });
+
+          expect(stored?.isRead).toBe(false);
+          expect(instant(stored?.fetchedAt)).toBe(instant(at(10_000)));
+          expect((await stores.messages.get(accountId, 'm'))?.isRead).toBe(false);
+        });
+
+        test('counts as a new copy: a whole copy that was requested before it does not replace the row', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(accountId, [mail('m', 1, { fetchedAt: at(0) })]);
+          await stores.messages.setRead(accountId, 'm', { isRead: true, requestedAt: at(5_000) });
+
+          await stores.messages.upsert(accountId, [
+            mail('m', 1, { isRead: false, subject: 'An older copy', fetchedAt: at(3_000) }),
+          ]);
+          const afterTheOlder = await stores.messages.get(accountId, 'm');
+          await stores.messages.upsert(accountId, [
+            mail('m', 1, { isRead: false, subject: 'A newer copy', fetchedAt: at(6_000) }),
+          ]);
+          const afterTheNewer = await stores.messages.get(accountId, 'm');
+
+          expect(afterTheOlder).toMatchObject({ isRead: true, subject: 'Subject of m' });
+          expect(afterTheNewer).toMatchObject({ isRead: false, subject: 'A newer copy' });
+        });
+
+        test('returns null for a message the mirror does not hold, and creates none', async () => {
+          const accountId = await accountWith([folder('inbox')]);
+
+          const stored = await stores.messages.setRead(accountId, 'not-held', {
+            isRead: true,
+            requestedAt: at(5_000),
+          });
+
+          expect(stored).toBeNull();
+          expect(await stores.messages.holds(accountId, 'not-held')).toBe(false);
+        });
+
+        test('changes the message of one account only', async () => {
+          const first = await accountWith([folder('inbox')]);
+          const second = await accountWith([folder('inbox')]);
+          await stores.messages.upsert(first, [mail('shared-id', 1)]);
+          await stores.messages.upsert(second, [mail('shared-id', 1), mail('only-second', 2)]);
+
+          await stores.messages.setRead(first, 'shared-id', { isRead: true, requestedAt: at(5_000) });
+          const notHeld = await stores.messages.setRead(first, 'only-second', {
+            isRead: true,
+            requestedAt: at(5_000),
+          });
+
+          expect(notHeld).toBeNull();
+          expect((await stores.messages.get(first, 'shared-id'))?.isRead).toBe(true);
+          expect((await stores.messages.get(second, 'shared-id'))?.isRead).toBe(false);
+          expect((await stores.messages.get(second, 'only-second'))?.isRead).toBe(false);
+        });
+      });
+
+      describe('a page of the folder list (4.7)', () => {
+        test('holds the synced folders in the order of their ids, and says that more follow', async () => {
+          const accountId = await accountWith([
+            folder('c'),
+            folder('a'),
+            folder('not-synced', { synced: false }),
+            folder('b'),
+          ]);
+
+          const first = await stores.folders.pageSynced(accountId, { afterId: null, limit: 2 });
+          const second = await stores.folders.pageSynced(accountId, { afterId: 'b', limit: 2 });
+
+          expect(first.folders.map((one) => one.id)).toEqual(['a', 'b']);
+          expect(first.more).toBe(true);
+          expect(second.folders.map((one) => one.id)).toEqual(['c']);
+          expect(second.more).toBe(false);
+        });
+
+        test('says that nothing follows the page that ends the list, even a full one', async () => {
+          const accountId = await accountWith([folder('a'), folder('b')]);
+
+          const page = await stores.folders.pageSynced(accountId, { afterId: null, limit: 2 });
+
+          expect(page.folders.map((one) => one.id)).toEqual(['a', 'b']);
+          expect(page.more).toBe(false);
+        });
+
+        test('is empty for an account that has no folders yet', async () => {
+          const accountId = await stores.newAccount();
+
+          expect(await stores.folders.pageSynced(accountId, { afterId: null, limit: 100 })).toEqual({
+            folders: [],
+            more: false,
+          });
+        });
+
+        test('compares ids byte by byte, as the database does (6.7)', async () => {
+          const accountId = await accountWith([folder('a'), folder('B'), folder('C')]);
+
+          const page = await stores.folders.pageSynced(accountId, { afterId: 'B', limit: 10 });
+
+          expect(page.folders.map((one) => one.id)).toEqual(['C', 'a']);
+        });
+
+        test('holds each folder as the store has it', async () => {
+          const accountId = await accountWith([
+            folder('inbox', { displayName: 'Inbox', wellKnownName: 'inbox' }),
+            folder('below', { parentFolderId: 'inbox' }),
+          ]);
+          await stores.folders.beginSetup(accountId, 'inbox', {
+            syncedFrom: '2026-12-10T00:00:00Z',
+          });
+
+          const page = await stores.folders.pageSynced(accountId, { afterId: null, limit: 10 });
+
+          expect(page.folders).toEqual([
+            await stores.folders.get(accountId, 'below'),
+            await stores.folders.get(accountId, 'inbox'),
+          ]);
+        });
+
+        test('never holds a folder of another account', async () => {
+          const first = await accountWith([folder('inbox')]);
+          await accountWith([folder('inbox'), folder('only-second')]);
+
+          const page = await stores.folders.pageSynced(first, { afterId: null, limit: 10 });
+
+          expect(page.folders.map((one) => one.id)).toEqual(['inbox']);
+        });
+
+        test.each([0, -1, 1.5, FOLDERS_PER_PAGE + 1, Number.NaN])(
+          'refuses %p as the size of a page: it takes 1 to 100 folders',
+          async (limit) => {
+            const accountId = await accountWith([folder('inbox')]);
+
+            await expect(
+              stores.folders.pageSynced(accountId, { afterId: null, limit }),
+            ).rejects.toThrow();
+          },
+        );
       });
     });
   });
