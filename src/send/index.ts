@@ -18,7 +18,7 @@
  *   nothing that a row could be found by.
  */
 import { readDeclaredJsonBody } from '../middleware/body';
-import { ApiError } from '../middleware/error';
+import { ApiError, noSuchRoute } from '../middleware/error';
 import type { ErrorDetail } from '../middleware/error';
 import type { Mailbox, OutgoingMessage, OutgoingRecipient } from '../types/provider';
 
@@ -286,7 +286,7 @@ const ACCEPTED = JSON.stringify({ data: { status: 'accepted' }, meta: {} });
 export function createSendHandler(options: SendOptions): SendHandler {
   return async (request, accountId) => {
     if (request.method !== 'POST') {
-      throw new ApiError('NOT_FOUND', 'No such route.');
+      throw noSuchRoute();
     }
     // The whole request is checked before any other work (3.1): no mailbox is opened for one
     // that is refused, and no token is fetched.

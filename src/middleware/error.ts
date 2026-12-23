@@ -51,6 +51,9 @@ export class ApiError extends Error {
   }
 }
 
+/** The answer to a path or a method that the contract does not define (section 4). */
+export const noSuchRoute = (): ApiError => new ApiError('NOT_FOUND', 'No such route.');
+
 export function errorResponse(error: ApiError): Response {
   const envelope = {
     error: { code: error.code, message: error.message, details: error.details },
@@ -77,6 +80,13 @@ const PROVIDER_FAILURES: Record<ProviderResponseCode, string> = {
   PROVIDER_UNAVAILABLE: 'The mail provider failed or could not be reached.',
   PROVIDER_TIMEOUT: 'The mail provider did not answer within 10 seconds.',
 };
+
+/**
+ * The answer for an account that needs a new sign-in (3.2, A14). The words are the same
+ * whether the provider has just refused the account or the store says that it did before.
+ */
+export const reauthRequired = (): ApiError =>
+  new ApiError('REAUTH_REQUIRED', PROVIDER_FAILURES.REAUTH_REQUIRED);
 
 const isProviderResponseCode = (code: ProviderErrorCode): code is ProviderResponseCode =>
   Object.prototype.hasOwnProperty.call(PROVIDER_FAILURES, code);
