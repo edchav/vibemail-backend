@@ -66,7 +66,8 @@ const tick = (): Promise<void> =>
 type Call = (mailbox: GraphMailbox) => Promise<unknown>;
 
 // One call of each of the five methods that read. The four that keep the subscription have
-// their tests in graph-watches.test.ts, and the one that sends has its own in graph-send.test.ts.
+// their tests in graph-watches.test.ts, the one that sends has its own in graph-send.test.ts,
+// and the one that sets a read state has its own in graph-mark-read.test.ts.
 const CALLS: Array<[string, Call]> = [
   ['findWellKnownFolder', (mailbox) => mailbox.findWellKnownFolder('inbox')],
   ['listFolderChanges', (mailbox) => mailbox.listFolderChanges({ cursor: null })],
@@ -1736,6 +1737,7 @@ export type TheMailboxReadsSendsAndKeepsTheSubscription = Assert<
     | 'listMessageChanges'
     | 'getMessage'
     | 'sendMessage'
+    | 'markRead'
     | 'createWatch'
     | 'renewWatch'
     | 'listWatches'
@@ -1749,6 +1751,7 @@ export type EveryMethodIsTheProviderInterfaces = [
   Assert<Equal<GraphMailbox['listMessageChanges'], Mailbox['listMessageChanges']>>,
   Assert<Equal<GraphMailbox['getMessage'], Mailbox['getMessage']>>,
   Assert<Equal<GraphMailbox['sendMessage'], Mailbox['sendMessage']>>,
+  Assert<Equal<GraphMailbox['markRead'], Mailbox['markRead']>>,
   Assert<Equal<GraphMailbox['createWatch'], Mailbox['createWatch']>>,
   Assert<Equal<GraphMailbox['renewWatch'], Mailbox['renewWatch']>>,
   Assert<Equal<GraphMailbox['listWatches'], Mailbox['listWatches']>>,

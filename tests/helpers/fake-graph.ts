@@ -16,10 +16,13 @@
  * - a subscription that has run out no longer exists;
  * - a notification names the message by the form of id its subscription was created with (3.4);
  * - a message is taken for delivery with `202` and an empty answer, so no id comes back (4.3);
- * - a message that names no recipient is refused with 400.
+ * - a message that names no recipient is refused with 400;
+ * - a change of a message's read state is answered with the whole message as it is now, gives
+ *   the message a new time of change, and shows in the next listing of changes (4.4).
  *
  * Where it is stricter than Graph, to make a mistake show: a body comes as HTML only when the
- * request asks for HTML, and a message is taken only at `/me/sendMail` as the contract spells it.
+ * request asks for HTML, a message is taken only at `/me/sendMail` as the contract spells it,
+ * and of a message nothing but its read state can be changed.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -826,6 +829,30 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
     return json(202, undefined);
   };
 
+  /** `PATCH /me/messages/{id}`: Graph changes the message and answers with it (4.4). */
+  const updateMessage = (id: string, request: GraphRequest, view: View): Response => {
+    const stored = messages.get(id);
+    if (stored === undefined) {
+      return notFound();
+    }
+    const sendsJson = (request.headers['content-type'] ?? '').startsWith('application/json');
+    const { body } = request;
+    if (
+      !sendsJson ||
+      !isJson(body) ||
+      Object.keys(body).length !== 1 ||
+      typeof body.isRead !== 'boolean'
+    ) {
+      return badRequest();
+    }
+    touchMessage(String(stored.parentFolderId), id);
+    Object.assign(stored, { isRead: body.isRead, lastModifiedDateTime: timeOfChange() });
+    return json(200, {
+      '@odata.context': `${BASE}/$metadata#users('me')/messages/$entity`,
+      ...render({ id, removed: false, json: stored }, selectOf(request), view),
+    });
+  };
+
   const answer = (request: GraphRequest): Response | Promise<Response> => {
     const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1];
     const issued = microsoft.issued.some((tokens) => tokens.accessToken === token);
@@ -843,6 +870,9 @@ export function createFakeGraph(microsoft: FakeMicrosoft): FakeGraph {
       return sendMail(request);
     }
     const target = route(request.path);
+    if (target !== null && target.kind === 'message' && request.method === 'PATCH') {
+      return updateMessage(target.id, request, viewOf(request));
+    }
     if (target === null || request.method !== 'GET') {
       return badRequest();
     }

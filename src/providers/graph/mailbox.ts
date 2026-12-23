@@ -1,8 +1,9 @@
 /**
- * One account's mailbox at Microsoft Graph (CONTRACT.md 3.4, 7.6): so far, the five methods that
- * read, the one that sends (4.3) and the four that keep the subscription (5.4). Graph is called
- * from this file and from nowhere else, and always with a token from the token layer. Graph's
- * JSON and status codes end here: what leaves is the engine's own shapes, or a ProviderError.
+ * One account's mailbox at Microsoft Graph (CONTRACT.md 3.4, 7.6): the five methods that read,
+ * the one that sends (4.3), the one that sets a message's read state (4.4) and the four that
+ * keep the subscription (5.4). Graph is called from this file and from nowhere else, and always
+ * with a token from the token layer. Graph's JSON and status codes end here: what leaves is the
+ * engine's own shapes, or a ProviderError.
  */
 import { Client, ResponseType } from '@microsoft/microsoft-graph-client';
 
@@ -26,8 +27,8 @@ import {
 } from './normalize';
 
 /**
- * The part of `Mailbox` that is built so far: the five methods that read, the one that sends,
- * and the four that keep the subscription.
+ * Every method of `Mailbox` that sends a request to Graph. The one that is left,
+ * `refreshAccessToken`, is the token layer's (`auth.ts`), and `index.ts` joins the two.
  */
 export type GraphMailbox = Pick<
   Mailbox,
@@ -37,6 +38,7 @@ export type GraphMailbox = Pick<
   | 'listMessageChanges'
   | 'getMessage'
   | 'sendMessage'
+  | 'markRead'
   | 'createWatch'
   | 'renewWatch'
   | 'listWatches'
@@ -581,6 +583,28 @@ export function createGraphMailbox(options: GraphMailboxOptions): GraphMailbox {
       if (answer.status < 200 || answer.status >= 300) {
         throw failureOf(answer);
       }
+    },
+
+    async markRead(messageId, isRead) {
+      // Graph answers with the whole message as it is now, its body included, so the request
+      // carries both preferences, as every request does that returns a body (3.4). The read
+      // state is all that is taken from the answer: what else the message holds reaches the
+      // mirror as every other change does (5.7).
+      const answer = await call(`/me/messages/${encodeURIComponent(messageId)}`, null, WITH_HTML_BODIES, {
+        method: 'PATCH',
+        body: { isRead },
+      });
+      if (isGone(answer)) {
+        return { status: 'gone', requestedAt: answer.sentAt };
+      }
+      if (answer.status !== 200) {
+        throw failureOf(answer);
+      }
+      const reported = isRecord(answer.body) ? answer.body.isRead : undefined;
+      if (typeof reported !== 'boolean') {
+        throw unusable(answer);
+      }
+      return { status: 'updated', isRead: reported, requestedAt: answer.sentAt };
     },
 
     async createWatch({ secret }) {
