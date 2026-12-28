@@ -104,7 +104,7 @@ export function cookieOf(response: Response): string {
 }
 
 /** The fragment of the address that a redirect sends the browser to, as its fields. */
-export function fragmentOf(response: Response): URLSearchParams {
+export function fragmentOf(response: Pick<Response, 'headers'>): URLSearchParams {
   const location = response.headers.get('location') ?? '';
   const at = location.indexOf('#');
   return new URLSearchParams(at === -1 ? '' : location.slice(at + 1));
