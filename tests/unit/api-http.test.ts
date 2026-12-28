@@ -171,6 +171,9 @@ describe('the files of 8.5', () => {
     expect(vercelJson()).toEqual({
       $schema: 'https://openapi.vercel.sh/vercel.json',
       framework: null,
+      // The install command is named, as in the course's file. An empty value would skip the
+      // installation (D32).
+      installCommand: 'npm install',
       // No build script runs, and nothing but `public/` is served as a file (D31).
       buildCommand: '',
       outputDirectory: 'public',
