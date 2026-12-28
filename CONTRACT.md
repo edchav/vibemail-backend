@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.3, 2026-12-17. It adds four decisions of the owner to version 1.2: the generated database types live in `src/types/database.ts` (D28), the folder layout follows the course this project is built alongside (D29), TypeScript 7 is the only TypeScript version (D30), and Vercel runs no build script (D31). What the engine does has not changed.
+Version 1.4, 2026-12-28. It adds one decision of the owner to version 1.3: `vercel.json` names the install command, `npm install` (D32). What the engine does has not changed.
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D31) are the owner's decisions.
+- (D1) to (D32) are the owner's decisions.
 
 ## Contents
 
@@ -1511,6 +1511,7 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "installCommand": "npm install",
   "buildCommand": "",
   "outputDirectory": "public",
   "git": { "deploymentEnabled": false },
@@ -1530,6 +1531,7 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 - **Fixed file names.** No file name contains a parameter, such as `[id].ts`. Vercel matches such files only after the rewrites, so the last rewrite would answer their requests with a `404`. The function for one message takes the id from the path of the request.
 - **`public/`** holds a single `robots.txt` that keeps search engines out. If the folder did not exist, Vercel would serve the root of the repository, and with it the source code and these documents.
 - **No build script.** Vercel compiles the files in `api/` itself. Without the empty `buildCommand` it would also run the `build` script in `package.json`, whose output nothing uses. (D31)
+- **The install command.** `installCommand` names `npm install`, as the course's file does. Vercel runs the same command by itself, because the repository has a `package-lock.json`, so the line changes nothing in a deployment. An empty value would skip the installation. (D32)
 - **Deployments.** A push deploys nothing, not even a push to `main`. Once the owner has approved it (8.4), a production deployment is made with `vercel deploy --prod`. **(A17)**
 - **The schedule** runs at 03:00 UTC. It calls the path with `POST` and sends `CRON_SECRET` by itself. Its name stays `maintenance`, because renaming it resets its history.
 - The functions behind the first two rewrites also answer at their own paths, `/api/webhook/graph` and `/api/v1/messages/item`. That does no harm, because the same checks apply there.
@@ -1610,8 +1612,9 @@ None of these is built, and none is needed for the acceptance criteria.
 | D29 | The folder layout follows the course this project is built alongside, [JacintoDesign/vibemail-backend](https://github.com/JacintoDesign/vibemail-backend), which does for Gmail what this engine does for Outlook. Where it differs, this contract gives the reason: the migrations are in `supabase/migrations/` (D26), no file in `api/` has a parameter in its name (A31), and `scripts/` holds the refresh script for the check of unit 2 (7.7). (3) |
 | D30 | TypeScript 7 is the only TypeScript version. `ts-jest` does not run on it, so `@swc/jest` compiles the tests. It does not check types, so the type check covers `tests/` as well, through a `tsconfig.test.json` like the one in the course's project. (7.7) |
 | D31 | Vercel runs no build script. `buildCommand` is empty in `vercel.json`, as in the course's project, and the `build` script in `package.json` is for local use. (8.5) |
+| D32 | `vercel.json` names the install command, `npm install`, as in the course's project. Vercel runs the same command by itself where there is a `package-lock.json`, so a deployment installs as before. (8.5) |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1651,7 +1654,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 
 ### 10.3 Facts this contract relies on
 
-Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself. The facts about TypeScript 7, the Supabase CLI's `--remote` and Vercel's `build` script were checked on 2026-12-17.
+Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself. The facts about TypeScript 7, the Supabase CLI's `--remote` and Vercel's `build` script were checked on 2026-12-17. Vercel's install command was checked on 2026-12-28.
 
 **Microsoft Graph**
 
@@ -1690,6 +1693,7 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - `git.deploymentEnabled: false` in `vercel.json` stops a push from creating deployments.
 - `vercel dev` downloads the linked project's Development variables by itself. `vercel pull` stores project settings and variables under `.vercel/` for `vercel build`.
 - The `build` script in `package.json` runs in a deployment unless `buildCommand` in `vercel.json` overrides it.
+- Where there is a `package-lock.json` and no lockfile of another package manager, Vercel installs with `npm install`. `installCommand` in `vercel.json` overrides the install command of the project's settings, and an empty value skips the installation.
 
 **TypeScript 7**
 
