@@ -10,9 +10,11 @@ import notFoundFunction from '../../api/not-found';
 import type { Handlers } from '../../src/handlers';
 import type { Handler } from '../../src/middleware/error';
 import {
+  addAccount,
   CALLBACK_PATH,
   cookieOf,
   createApiWorld,
+  fillMirror,
   LOGIN_PATH,
   signedIn,
   TEST_FRONTEND_URL,
@@ -31,6 +33,7 @@ import {
   servedAt,
   vercelJson,
 } from '../helpers/http-server';
+import { storeTestFolder } from '../helpers/mirror-store-suite';
 import { addMail, receivedAt } from '../helpers/sync-world';
 import { TEST_FRONTEND_ORIGIN } from '../helpers/test-env';
 import type { TestEnv } from '../helpers/test-env';
@@ -47,6 +50,7 @@ const MESSAGES = '/api/v1/messages';
 const ONE_MESSAGE = `${MESSAGES}/${ID}`;
 const FOLDERS = '/api/v1/folders';
 const WEBHOOK = '/webhook/graph';
+const CRON = '/api/cron/maintenance';
 const DAY_S = 24 * 60 * 60;
 
 // The request body of the example in 4.3.
@@ -167,7 +171,9 @@ function filesBelow(folder: string): string[] {
 }
 
 describe('the files of 8.5', () => {
-  test('vercel.json is the one of the contract, without the schedule of unit 5', () => {
+  // The course's prompt asks for a `crons` array. The contract has a schedule of Vercel
+  // Schedules in its place, and this comparison allows no key beside the ones it names.
+  test('vercel.json is the one of the contract, in its final form', () => {
     expect(vercelJson()).toEqual({
       $schema: 'https://openapi.vercel.sh/vercel.json',
       framework: null,
@@ -184,7 +190,21 @@ describe('the files of 8.5', () => {
         { source: '/api/v1/messages/:id', destination: '/api/v1/messages/item' },
         { source: '/(.*)', destination: '/api/not-found' },
       ],
+      // The daily run, at 03:00 UTC. The schedule keeps its name: a new name resets its history.
+      schedules: {
+        maintenance: { schedule: '0 3 * * *', path: '/api/cron/maintenance' },
+      },
     });
+  });
+
+  // A schedule that names no method calls its path with POST, which is the one method of the
+  // cron endpoint (4.9). The path is the one of the function's own file: no rewrite leads there.
+  test('the schedule calls the cron function at the path of its file', () => {
+    const { maintenance } = vercelJson().schedules as Record<string, Record<string, unknown>>;
+
+    expect(maintenance.requestMethod).toBeUndefined();
+    expect(servedAt('api/cron/maintenance.ts')).toEqual([maintenance.path]);
+    expect(functionAt(String(maintenance.path))).toBe('cron');
   });
 
   test('every rewrite leads to a function of the table', () => {
@@ -212,10 +232,10 @@ describe('the files of 8.5', () => {
   });
 
   // The test server gives a path to a handler by the table, whether the file of the function
-  // is written or not. Six files are not: each gives its handler the stores on Supabase and
+  // is written or not. Seven files are not: each gives its handler the stores on Supabase and
   // `waitUntil`, and they wait for both (7.2). A store in memory never goes behind a function
-  // file. The day one of the six is written, this list has to say so.
-  test('the files of the table are in api/, but for the six that wait for the stores', () => {
+  // file. The day one of the seven is written, this list has to say so.
+  test('the files of the table are in api/, but for the seven that wait for the stores', () => {
     const files = filesBelow('api');
 
     expect(FUNCTION_FILES.map(([file]) => file).filter((file) => !files.includes(file))).toEqual([
@@ -225,6 +245,7 @@ describe('the files of 8.5', () => {
       'api/v1/messages/item.ts',
       'api/v1/folders.ts',
       'api/webhook/graph.ts',
+      'api/cron/maintenance.ts',
     ]);
   });
 
@@ -461,6 +482,7 @@ describe('the test server routes by the path that the function is handed (8.5)',
     message: telling('message'),
     folders: telling('folders'),
     webhook: telling('webhook'),
+    cron: telling('cron'),
     notFound: telling('notFound'),
   };
 
@@ -469,6 +491,7 @@ describe('the test server routes by the path that the function is handed (8.5)',
     [WEBHOOK, 'webhook', WEBHOOK],
     ['/api/webhook/graph', 'webhook', '/api/webhook/graph'],
     [ONE_MESSAGE, 'message', ONE_MESSAGE],
+    [CRON, 'cron', CRON],
     // Two slashes at the start are a part of the path. What follows them is no host.
     [`//x${FOLDERS}`, 'notFound', `//x${FOLDERS}`],
     [`//x${WEBHOOK}`, 'notFound', `//x${WEBHOOK}`],
@@ -580,7 +603,7 @@ describe('a function answers at the paths of the contract alone', () => {
   const NO_ROUTE = { error: { code: 'NOT_FOUND', message: 'No such route.', details: [] } };
 
   // Every path of the contract (section 4, 8.5). No function answers at the path of another.
-  const EVERY_PATH = [LOGIN_PATH, CALLBACK_PATH, MESSAGES, ONE_MESSAGE, FOLDERS, WEBHOOK, '/api/webhook/graph'];
+  const EVERY_PATH = [LOGIN_PATH, CALLBACK_PATH, MESSAGES, ONE_MESSAGE, FOLDERS, WEBHOOK, '/api/webhook/graph', CRON];
 
   const ALONE: Array<['login' | 'callback' | 'folders', string]> = [
     ['login', LOGIN_PATH],
@@ -726,6 +749,113 @@ describe('a function answers at the paths of the contract alone', () => {
     });
   });
 
+  // The cron endpoint has one path, the one of its file (4.9). At any other path it is no route
+  // either, and says so before it looks at the secret or at the settings: no daily run is done
+  // for a call that came in somewhere else.
+  describe('the function of the cron endpoint', () => {
+    const elsewhere = [
+      `${CRON}/`,
+      `${CRON}.ts`,
+      `${CRON}.js`,
+      `${CRON}/index`,
+      `${CRON}s`,
+      CRON.toUpperCase(),
+      `/x${CRON}`,
+      `//x${CRON}`,
+      '/api/cron',
+      '/cron/maintenance',
+      '/',
+      // The path to the letter: two slashes are not one, and an escape is not the character that
+      // it stands for. An escape that cannot be read is no route either.
+      `/${CRON}`,
+      '/api/cron//maintenance',
+      '/api/cron%2Fmaintenance',
+      '/api/cron/%6daintenance',
+      '/%zz',
+      // The cron endpoint is not under the base path of the client's endpoints.
+      '/api/v1/cron/maintenance',
+      // The path of the course's prompt, and the one of the course's repository.
+      '/api/cron/renew-subscriptions',
+      '/api/cron/renew-watch',
+      // The path of another function.
+      ...EVERY_PATH.filter((other) => other !== CRON),
+    ];
+    const withSecret = (world: ApiWorld): { headers: Record<string, string> } => ({
+      headers: { authorization: `Bearer ${world.env.CRON_SECRET}` },
+    });
+
+    test('at its own path it does the daily run, with a query or without one (4.9)', async () => {
+      const { world } = await signedIn();
+      const sentToGraph = world.graph.requests.length;
+
+      const plain = await world.call(world.handlers.cron, 'POST', CRON, withSecret(world));
+      const asked = await world.call(world.handlers.cron, 'POST', `${CRON}?x=1`, withSecret(world));
+
+      for (const response of [plain, asked]) {
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          data: { renewed: 1, recreated: 0, failed: 0, skipped: 0 },
+          meta: {},
+        });
+      }
+      // Each of the two runs has renewed the subscription of the account.
+      expect(
+        world.graph.requests
+          .slice(sentToGraph)
+          .filter((sent) => sent.method === 'PATCH' && sent.path.startsWith('/v1.0/subscriptions/')),
+      ).toHaveLength(2);
+    });
+
+    test.each(elsewhere)('at %s it answers 404 NOT_FOUND, with the secret or without it', async (other) => {
+      const stored = signed.world.stored();
+      const sentToGraph = signed.world.graph.requests.length;
+      const logged = signed.world.logged.length;
+
+      const answers = [
+        await signed.world.call(signed.world.handlers.cron, 'POST', other, withSecret(signed.world)),
+        await signed.world.call(signed.world.handlers.cron, 'POST', other),
+        await signed.world.call(signed.world.handlers.cron, 'GET', other, withSecret(signed.world)),
+        await signed.world.call(signed.world.handlers.cron, 'OPTIONS', other),
+      ];
+
+      for (const response of answers) {
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual(NO_ROUTE);
+        expect(response.headers.get('access-control-allow-origin')).toBeNull();
+      }
+      // No run was done: nothing was written, Graph was not asked, and no line was logged.
+      expect(signed.world.stored()).toBe(stored);
+      expect(signed.world.graph.requests).toHaveLength(sentToGraph);
+      expect(signed.world.logged).toHaveLength(logged);
+    });
+
+    test('at another path it asks nothing of a store, with the secret or without it', async () => {
+      const asked: string[] = [];
+      const world = createApiWorld({ stores: watched(asked) });
+
+      const answers = [
+        await world.call(world.handlers.cron, 'POST', `${CRON}.ts`, withSecret(world)),
+        await world.call(world.handlers.cron, 'POST', `${CRON}/`),
+      ];
+
+      for (const response of answers) {
+        expect([response.status, await response.json()]).toEqual([404, NO_ROUTE]);
+      }
+      // The path is looked at first: no store was made, and none was read.
+      expect(asked).toEqual([]);
+      expect(world.storesAskedFor()).toBe(0);
+    });
+
+    test('at another path it answers so while a setting cannot be read (8.1)', async () => {
+      const world = createApiWorld({ env: { CRON_SECRET: undefined } });
+
+      const response = await world.call(world.handlers.cron, 'POST', `${CRON}.ts`);
+
+      expect([response.status, await response.json()]).toEqual([404, NO_ROUTE]);
+      expect(world.logged).toEqual([]);
+    });
+  });
+
   // The list and a single message have a function file each (8.5), and which of the two a path
   // reaches is the platform's matter. The file of the list is `index.ts`: should the platform
   // serve it under that name too, the function of the list gets `/api/v1/messages/index`, and
@@ -861,6 +991,11 @@ describe('any other path or method is answered 404 NOT_FOUND (section 4)', () =>
     // The paths of the course's prompt that the contract does not have.
     '/api/v1/auth/microsoft/start',
     `${ONE_MESSAGE}/read`,
+    '/api/cron/renew-subscriptions',
+    // The course's prompt calls the daily job with GET. The contract has POST alone (4.9).
+    CRON,
+    `${CRON}/`,
+    '/api/cron',
   ])('GET %s', async (path) => {
     const answer = await call(signed.world, 'get', path, { jwt: signed.jwt });
 
@@ -923,6 +1058,11 @@ describe('any other path or method is answered 404 NOT_FOUND (section 4)', () =>
     ['delete', WEBHOOK, false],
     ['options', WEBHOOK, false],
     ['get', '/api/webhook/graph', false],
+    ['put', CRON, false],
+    ['patch', CRON, false],
+    ['delete', CRON, false],
+    ['options', CRON, false],
+    ['post', '/api/cron/renew-subscriptions', false],
     ['post', '/nowhere', false],
     ['delete', '/nowhere', false],
     ['options', '/nowhere', false],
@@ -945,7 +1085,7 @@ describe('any other path or method is answered 404 NOT_FOUND (section 4)', () =>
     expect(signed.world.graph.requests).toHaveLength(sentToGraph);
   });
 
-  test.each([LOGIN_PATH, CALLBACK_PATH, MESSAGES, ONE_MESSAGE, FOLDERS, WEBHOOK, '/nowhere'])(
+  test.each([LOGIN_PATH, CALLBACK_PATH, MESSAGES, ONE_MESSAGE, FOLDERS, WEBHOOK, CRON, '/nowhere'])(
     'HEAD %s',
     async (path) => {
       const answer = await call(signed.world, 'head', path, { jwt: signed.jwt });
@@ -1349,6 +1489,347 @@ describe('what the composition gives the handlers of the settings (7.2, 8.1)', (
   });
 });
 
+describe('the cron endpoint over HTTP (4.9)', () => {
+  const COUNTS_OF_ONE = { renewed: 1, recreated: 0, failed: 0, skipped: 0 };
+  const NONE = { renewed: 0, recreated: 0, failed: 0, skipped: 0 };
+  const secretOf = (world: ApiWorld): string => `Bearer ${world.env.CRON_SECRET}`;
+  const isRenewal = (sent: { method: string; path: string }): boolean =>
+    sent.method === 'PATCH' && sent.path.startsWith('/v1.0/subscriptions/');
+
+  test('with the secret of the environment it does the daily run, and answers 200 with the four counts', async () => {
+    const { world } = await signedIn();
+    const sentToGraph = world.graph.requests.length;
+    const handedOver = world.handedOver.length;
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.status).toBe(200);
+    expect(answer.headers['content-type']).toBe('application/json; charset=utf-8');
+    expect(answer.body).toEqual({ data: COUNTS_OF_ONE, meta: {} });
+    // The endpoint is not for a browser (3.2).
+    expect(corsOf(answer)).toEqual(NO_CORS);
+    // T3.10: the subscription PATCH and the folder delta request, and nothing else.
+    expect(world.graph.requests.slice(sentToGraph).map((sent) => `${sent.method} ${sent.path}`)).toEqual([
+      `PATCH /v1.0/subscriptions/${world.graph.subscriptions()[0]?.id}`,
+      'GET /v1.0/me/mailFolders/delta',
+    ]);
+    // The answer waited for the run (A24): nothing of it was left to waitUntil.
+    expect(world.handedOver).toHaveLength(handedOver);
+    expect(world.logged).toEqual([{ level: 'info', event: 'daily-run-finished', fields: COUNTS_OF_ONE }]);
+  });
+
+  // T3.15, and V4 of the deployed check (2.4).
+  test.each<[string, (signed: SignedIn) => string | undefined]>([
+    ['no Authorization header', () => undefined],
+    ['another secret', () => `Bearer ${randomBytes(24).toString('base64url')}`],
+    ['the JWT of an account', ({ jwt }) => `Bearer ${jwt}`],
+    ['the secret without its scheme', ({ world }) => String(world.env.CRON_SECRET)],
+  ])('to %s it answers 401 UNAUTHENTICATED, sends nothing to Graph and changes nothing in the store (T3.15)', async (_what, header) => {
+    const signed = await signedIn();
+    const stored = signed.world.stored();
+    const sentToGraph = signed.world.graph.requests.length;
+    const sentToMicrosoft = signed.world.microsoft.requests.length;
+
+    const answer = await call(signed.world, 'post', CRON, { authorization: header(signed) });
+
+    expect(expectFailure(answer, 401, 'UNAUTHENTICATED')).toEqual({
+      code: 'UNAUTHENTICATED',
+      message: 'The request does not carry the right secret.',
+      details: [],
+    });
+    expect(corsOf(answer)).toEqual(NO_CORS);
+    expect(signed.world.stored()).toBe(stored);
+    expect(signed.world.graph.requests).toHaveLength(sentToGraph);
+    expect(signed.world.microsoft.requests).toHaveLength(sentToMicrosoft);
+    expect(signed.world.logged).toEqual([]);
+  });
+
+  test('the secret of the cron endpoint opens no endpoint of the UI', async () => {
+    const { world } = await signedIn();
+
+    const answer = await call(world, 'get', FOLDERS, { authorization: secretOf(world) });
+
+    expectFailure(answer, 401, 'UNAUTHENTICATED');
+  });
+
+  test('the daily run is background work: it asks Graph again (3.4)', async () => {
+    const { world } = await signedIn();
+    const unavailable = { status: 503, body: graphError('ServiceUnavailable'), headers: { 'retry-after': '0' } };
+    let failed = false;
+    world.graph.intercept((sent) => {
+      if (isRenewal(sent) && !failed) {
+        failed = true;
+        return unavailable;
+      }
+      return undefined;
+    });
+    const sentToGraph = world.graph.requests.length;
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.body).toEqual({ data: COUNTS_OF_ONE, meta: {} });
+    expect(world.graph.requests.slice(sentToGraph).filter(isRenewal)).toHaveLength(2);
+  });
+
+  test('a run that cannot go through the accounts is answered 500 INTERNAL_ERROR', async () => {
+    const { world } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        accounts: {
+          ...stores.accounts,
+          listIds: async () => {
+            throw new Error('The database is away.');
+          },
+        },
+      }),
+    });
+    const sentToGraph = world.graph.requests.length;
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(expectFailure(answer, 500, 'INTERNAL_ERROR').message).toBe('The engine could not handle the request.');
+    expect(corsOf(answer)).toEqual(NO_CORS);
+    expect(world.graph.requests).toHaveLength(sentToGraph);
+    expect(world.logged).toEqual([
+      { level: 'error', event: 'request-failed', fields: { failure: 'Error', message: 'The database is away.' } },
+    ]);
+  });
+
+  // The course's function lets every call through while the variable is not set. Here no call
+  // does a run then, whatever it carries: the endpoint answers as every endpoint does (8.1).
+  test.each<[string, string | undefined, string]>([
+    ['is missing', undefined, 'CRON_SECRET is not set.'],
+    ['is empty', '', 'CRON_SECRET is not set.'],
+    ['is too short', 'fifteen-letters', 'CRON_SECRET must have at least 16 characters.'],
+  ])('when CRON_SECRET %s, no call does the daily run', async (_when, value, message) => {
+    const world = createApiWorld({ env: { CRON_SECRET: value } });
+
+    const answers = [
+      await call(world, 'post', CRON),
+      await call(world, 'post', CRON, { authorization: 'Bearer' }),
+      await call(world, 'post', CRON, { authorization: `Bearer ${value ?? ''}` }),
+      // What a function sends that builds the header from a variable that is not set.
+      await call(world, 'post', CRON, { authorization: 'Bearer undefined' }),
+      await call(world, 'post', CRON, { authorization: 'Bearer null' }),
+    ];
+
+    for (const answer of answers) {
+      expectFailure(answer, 500, 'INTERNAL_ERROR');
+    }
+    expect(world.logged).toEqual(
+      answers.map(() => ({ level: 'error', event: 'request-failed', fields: { failure: 'Error', message } })),
+    );
+    expect(world.storesAskedFor()).toBe(0);
+    expect(world.graph.requests).toEqual([]);
+  });
+
+  // A value that was piped into `vercel env add` can end in a line break. The engine does not
+  // trim it to make the calls of the schedule match: the value is malformed, and the log says so.
+  test('when CRON_SECRET ends in a line break, no call does the daily run, also not one with the value without it', async () => {
+    const piped = `${randomBytes(24).toString('base64url')}\n`;
+    const world = createApiWorld({ env: { CRON_SECRET: piped } });
+
+    const answer = await call(world, 'post', CRON, { authorization: `Bearer ${piped.trim()}` });
+
+    expectFailure(answer, 500, 'INTERNAL_ERROR');
+    expect(world.logged).toEqual([
+      {
+        level: 'error',
+        event: 'request-failed',
+        fields: {
+          failure: 'Error',
+          message: 'CRON_SECRET must have no white space around it and no control character in it.',
+        },
+      },
+    ]);
+    expect(world.storesAskedFor()).toBe(0);
+  });
+
+  // L12 (7.7), as far as a test goes. The check itself is the owner's: a real mailbox, and
+  // `vercel schedules invoke maintenance --local` beside a running `vercel dev`.
+  test('after the run the folder list has the new name of a folder that was renamed in Outlook (L12)', async () => {
+    const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+      graph.addFolder({ id: 'projects-id', displayName: 'Projects' });
+    });
+    const names = async (): Promise<string[]> => {
+      const listed = await call(world, 'get', FOLDERS, { jwt });
+      return (listed.body as { data: Array<{ displayName: string }> }).data.map((folder) => folder.displayName);
+    };
+    // Two days are left of the subscription's six.
+    const expiry = new Date(Date.now() + 2 * DAY_S * 1000).toISOString();
+    await world.mirror.syncStates.storeSubscriptionExpiry(accountId, String(world.graph.subscriptions()[0]?.id), expiry);
+    world.graph.changeFolder('projects-id', { displayName: 'Clients' });
+    // Graph sends no notification for a folder (5.13): the list still has the old name.
+    expect(await names()).toContain('Projects');
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.body).toEqual({ data: COUNTS_OF_ONE, meta: {} });
+    const after = await names();
+    expect(after).toContain('Clients');
+    expect(after).not.toContain('Projects');
+    const state = world.mirror.syncStates.rows().find((row) => row.account_id === accountId);
+    expect(Date.parse(state?.subscription_expires_at ?? '')).toBeGreaterThan(Date.parse(expiry));
+  });
+
+  test('a subscription that Graph no longer has is created anew: Graph checks the webhook again and its notifications are taken (T3.7)', async () => {
+    const { world, jwt } = await signedIn();
+    const old = String(world.graph.subscriptions()[0]?.id);
+    world.graph.removeSubscription(old);
+    const handshakes = world.graph.handshakes.length;
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.body).toEqual({ data: { ...NONE, recreated: 1 }, meta: {} });
+    const held = world.graph.subscriptions().map((subscription) => subscription.id);
+    expect(held).toHaveLength(1);
+    expect(held).not.toContain(old);
+    // Graph created it after the engine's own webhook had answered the handshake for each of
+    // its two addresses (4.8).
+    expect(world.graph.handshakes).toHaveLength(handshakes + 2);
+    expect(world.logged).toEqual([{ level: 'info', event: 'daily-run-finished', fields: { ...NONE, recreated: 1 } }]);
+
+    // A notification of the new subscription carries the new clientState, and is taken.
+    const arrived = world.graph.addMessage('inbox-id', { id: 'after-the-run', receivedDateTime: receivedAt(50) });
+    const delivery = await call(world, 'post', WEBHOOK, {
+      body: { value: [world.graph.notification(arrived, 'created')] },
+    });
+    await world.settled();
+    expect(delivery.status).toBe(202);
+    expect((await call(world, 'get', `${MESSAGES}/after-the-run`, { jwt })).status).toBe(200);
+  });
+
+  test('an account whose grant has ended is counted failed on that day, and skipped from the next (5.13)', async () => {
+    const { world, jwt, accountId } = await signedIn();
+    // The user took the consent back: no token of before is taken, and no new one is issued (3.3).
+    world.microsoft.revokeGrant();
+    world.graph.refuseTokensIssuedSoFar();
+
+    const first = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual({ data: { ...NONE, failed: 1 }, meta: {} });
+    expect((await world.accounts.getTokens(accountId))?.status).toBe('reauth_required');
+    // The UI is told to sign in again.
+    expectFailure(await call(world, 'get', FOLDERS, { jwt }), 401, 'REAUTH_REQUIRED');
+    const sent = [world.graph.requests.length, world.microsoft.requests.length];
+
+    const second = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(second.body).toEqual({ data: { ...NONE, skipped: 1 }, meta: {} });
+    expect([world.graph.requests.length, world.microsoft.requests.length]).toEqual(sent);
+  });
+
+  test('an account whose mailbox setup has not completed is counted skipped, beside one that is renewed', async () => {
+    const { world } = await signedIn();
+    const signedInOnly = await addAccount(world);
+    const withFolders = await addAccount(world, 'third@example.com');
+    await fillMirror(world, withFolders, [storeTestFolder('their-folder')]);
+    const sent = [world.graph.requests.length, world.microsoft.requests.length];
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.body).toEqual({ data: { ...COUNTS_OF_ONE, skipped: 2 }, meta: {} });
+    // The one account that is set up: its renewal and its folder round, and no token request.
+    expect([world.graph.requests.length, world.microsoft.requests.length]).toEqual([sent[0] + 2, sent[1]]);
+    for (const accountId of [signedInOnly, withFolders]) {
+      expect((await world.accounts.getTokens(accountId))?.status).toBe('active');
+    }
+  });
+
+  test('an account whose stored tokens cannot be read is counted failed, the answer is still 200, and the account is left as it was (3.3, A24)', async () => {
+    const { world } = await signedIn();
+    const other = await addAccount(world);
+    await fillMirror(world, other, [storeTestFolder('their-folder')]);
+    await world.mirror.syncStates.completeMailboxSetup(other, new Date().toISOString());
+    const before = await world.accounts.getTokens(other);
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ data: { ...COUNTS_OF_ONE, failed: 1 }, meta: {} });
+    expect(await world.accounts.getTokens(other)).toEqual(before);
+    // Every step that needed a token failed, and each line names the account and no other.
+    const failures = world.logged.filter((line) => line.event === 'daily-run-step-failed');
+    expect(failures.length).toBeGreaterThan(0);
+    for (const line of failures) {
+      expect(line.fields).toMatchObject({
+        accountId: other,
+        failure: 'Error',
+        message: 'The stored tokens of the account cannot be read.',
+      });
+    }
+    expect(world.logged.filter((line) => line.event !== 'daily-run-step-failed')).toEqual([
+      { level: 'info', event: 'daily-run-finished', fields: { ...COUNTS_OF_ONE, failed: 1 } },
+    ]);
+    expect(JSON.stringify(world.logged)).not.toContain(String(before?.tokenCacheCiphertext));
+  });
+
+  test('an id that is listed and is no account any more is counted skipped, and nothing is sent for it', async () => {
+    const gone = randomUUID();
+    const { world } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        accounts: {
+          ...stores.accounts,
+          // The account was deleted between the listing and its turn (5.13).
+          listIds: async () => [...(await stores.accounts.listIds()), gone].sort(),
+        },
+      }),
+    });
+    const sent = [world.graph.requests.length, world.microsoft.requests.length];
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.body).toEqual({ data: { ...COUNTS_OF_ONE, skipped: 1 }, meta: {} });
+    expect([world.graph.requests.length, world.microsoft.requests.length]).toEqual([sent[0] + 2, sent[1]]);
+    expect(world.logged).toEqual([
+      { level: 'info', event: 'daily-run-finished', fields: { ...COUNTS_OF_ONE, skipped: 1 } },
+    ]);
+  });
+
+  test('an engine in which nobody has signed in answers four zeros, and reads nothing for a wrong secret', async () => {
+    const asked: string[] = [];
+    const world = createApiWorld({ stores: watched(asked) });
+
+    const refused = await call(world, 'post', CRON, { authorization: `Bearer ${randomBytes(24).toString('base64url')}` });
+
+    expectFailure(refused, 401, 'UNAUTHENTICATED');
+    // The stores were made, and nothing was asked of them (4.9).
+    expect(asked).toEqual([]);
+
+    const answer = await call(world, 'post', CRON, { authorization: secretOf(world) });
+
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ data: NONE, meta: {} });
+    expect(asked).toEqual(['accounts.listIds']);
+    expect(world.graph.requests).toEqual([]);
+    expect(world.microsoft.requests).toEqual([]);
+  });
+
+  test('a secret with a space and signs in it is compared to the letter', async () => {
+    const secret = 'a secret: with=signs, "quotes" & one space';
+    const { world } = await signedIn({ env: { CRON_SECRET: secret } });
+    const sentToGraph = world.graph.requests.length;
+
+    const refused = [
+      await call(world, 'post', CRON, { authorization: `Bearer ${secret.replace('with=signs', 'with=Signs')}` }),
+      await call(world, 'post', CRON, { authorization: `Bearer ${encodeURIComponent(secret)}` }),
+      await call(world, 'post', CRON, { authorization: `Bearer ${secret.replace('one space', 'one  space')}` }),
+      await call(world, 'post', CRON, { authorization: `Bearer "${secret}"` }),
+    ];
+
+    for (const answer of refused) {
+      expectFailure(answer, 401, 'UNAUTHENTICATED');
+    }
+    expect(world.graph.requests).toHaveLength(sentToGraph);
+
+    const answer = await call(world, 'post', CRON, { authorization: `Bearer ${secret}` });
+
+    expect(answer.body).toEqual({ data: COUNTS_OF_ONE, meta: {} });
+  });
+});
+
 describe('settings that cannot be read (8.1)', () => {
   // [what is wrong, the environment, what the log says, whether the origin of the UI can be read]
   const BROKEN: Array<[string, TestEnv, string, boolean]> = [
@@ -1385,6 +1866,9 @@ describe('settings that cannot be read (8.1)', () => {
     ),
     ['POST /webhook/graph', 'post', WEBHOOK, { value: [] }, false],
     ['the handshake of the webhook', 'post', `${WEBHOOK}?validationToken=abc`, undefined, false],
+    // The secret of the endpoint is a setting itself: before the settings are read, no header
+    // can be compared with it.
+    ['POST /api/cron/maintenance', 'post', CRON, undefined, false],
   ];
 
   describe.each(EVERY_ENDPOINT)('%s', (_name, method, path, body, withJwt) => {
@@ -1456,6 +1940,8 @@ describe('settings that cannot be read (8.1)', () => {
       await call(world, 'get', LOGIN_PATH),
       await call(world, 'get', MESSAGES, { jwt: world.jwtFor(randomUUID()) }),
       await call(world, 'post', WEBHOOK, { body: { value: [] } }),
+      // With the right secret, which no answer and no line may repeat either.
+      await call(world, 'post', CRON, { authorization: `Bearer ${world.env.CRON_SECRET}` }),
     ];
 
     const said = JSON.stringify([answers.map((answer) => answer.text), world.logged]);

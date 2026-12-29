@@ -19,6 +19,7 @@
  */
 import { createCallbackHandler } from './auth/callback';
 import { createLoginHandler } from './auth/login';
+import { createCronHandler } from './cron/maintenance';
 import type { AccountStore } from './db/accounts';
 import type { FolderStore } from './db/folders';
 import type { MessageStore } from './db/messages';
@@ -49,6 +50,8 @@ const FOLDERS_PATH = '/api/v1/folders';
 // The webhook has two: the path that Microsoft calls, which a rewrite leads to the function,
 // and the path of the function's own file, where it answers with the same checks (8.5).
 const WEBHOOK_PATHS = ['/webhook/graph', '/api/webhook/graph'];
+// The path of the cron function's file, which the schedule in `vercel.json` calls (8.5).
+const CRON_PATH = '/api/cron/maintenance';
 
 /** Every store of the engine (7.2). */
 export interface Stores {
@@ -65,6 +68,8 @@ export interface HandlersOptions {
   /**
    * The stores, for the database that the settings name. A function file gives the ones on
    * Supabase, a test the ones in memory (7.2). It is called once, after the settings were read.
+   * It makes the stores and sends nothing to the database: it is called before an endpoint has
+   * looked at who is asking, and the cron endpoint reads nothing for a wrong secret (4.9).
    */
   stores: (database: Config['database']) => Stores;
   /** What sends the requests to Microsoft. */
@@ -88,6 +93,8 @@ export interface Handlers {
   folders: Handler;
   /** `POST /webhook/graph` (4.8), and the same at the path of its file, `/api/webhook/graph`. */
   webhook: Handler;
+  /** `POST /api/cron/maintenance` (4.9). */
+  cron: Handler;
   /** Every path that the contract does not define (3.5). */
   notFound: Handler;
 }
@@ -97,6 +104,7 @@ interface Engine {
   login: Handler;
   callback: Handler;
   webhook: Handler;
+  cron: Handler;
   /** What the JWT check of every endpoint with a JWT works with (3.2). */
   jwtCheck: JwtCheck;
   read: ReadHandlers;
@@ -114,6 +122,9 @@ function build(options: HandlersOptions, log: Log): Engine {
   });
   // One unit of work for one request of the UI (3.3): a call to Microsoft is not repeated (3.4).
   const forTheUi = (accountId: string) => provider.mailbox(accountId, { mode: 'interactive' });
+  // One unit of work for one account after a delivery or in the daily run (3.3). It is
+  // background work: a call to Microsoft is tried up to 3 times (3.4).
+  const inTheBackground = (accountId: string) => provider.mailbox(accountId, { mode: 'background' });
 
   return {
     login: createLoginHandler({
@@ -133,9 +144,14 @@ function build(options: HandlersOptions, log: Log): Engine {
     }),
     webhook: createGraphWebhook({
       ...stores,
-      // One unit of work for one account after a delivery (3.3): background work.
-      mailbox: (accountId) => provider.mailbox(accountId, { mode: 'background' }),
+      mailbox: inTheBackground,
       waitUntil: options.waitUntil,
+      log,
+    }),
+    cron: createCronHandler({
+      ...stores,
+      mailbox: inTheBackground,
+      cronSecret: config.cronSecret,
       log,
     }),
     jwtCheck: { key: config.jwtKey, accounts: stores.accounts },
@@ -227,6 +243,7 @@ export function createHandlers(options: HandlersOptions): Handlers {
     message: messages,
     folders: at([FOLDERS_PATH], withJwt({ GET: route((made) => made.read.listFolders) })),
     webhook: at(WEBHOOK_PATHS, lazily('POST', (made) => made.webhook)),
+    cron: at([CRON_PATH], lazily('POST', (made) => made.cron)),
     notFound,
   };
 }

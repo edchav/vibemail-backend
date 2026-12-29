@@ -29,8 +29,8 @@ import { addMail, throughTheWaits } from '../helpers/sync-world';
 //    method, the address, the headers and the body that section 4 gives its endpoint.
 // 2. The inventory. The folders and their requests are the ones listed below, by name.
 // 3. The answers. Every request is sent to the engine as the file has it, and gets the status
-//    and the code that its name says, or `404 NOT_FOUND` while its endpoint is not built. What
-//    a request alone cannot cause, at Microsoft or inside the engine, is arranged first.
+//    and the code that its name says. What a request alone cannot cause, at Microsoft or inside
+//    the engine, is arranged first.
 //
 // Of what the descriptions say in words, only a part is held, and only where a test names it:
 // the status and the code of an expected response, the block of JSON after it, the sizes of a
@@ -46,7 +46,7 @@ import { addMail, throughTheWaits } from '../helpers/sync-world';
 // file the same way is not shown here: it is not run.
 //
 // The answers are those of the handlers. A request reaches its handler by the table of the
-// function files of 8.5, and six of those files are not written yet: they wait for the stores on
+// function files of 8.5, and seven of those files are not written yet: they wait for the stores on
 // Supabase. So no engine that runs serves these endpoints yet. The collection says so, and a
 // test below holds it to that for as long as it is so.
 //
@@ -551,8 +551,6 @@ interface Endpoint {
   body: boolean;
   /** Whether the endpoint answers with a redirect, which a client has to leave unfollowed. */
   redirects: boolean;
-  /** False while the engine does not have the endpoint yet. */
-  built: boolean;
   /** For a list: how many items a page holds when the request names no size, and at most. */
   pages?: { unasked: number; largest: number };
   rows: Row[];
@@ -637,7 +635,6 @@ const ENDPOINTS: Endpoint[] = [
     query: [],
     body: false,
     redirects: true,
-    built: true,
     rows: [
       succeeds('redirect to Microsoft', 302, {
         shows: (answer, { jar }, item) => {
@@ -662,7 +659,6 @@ const ENDPOINTS: Endpoint[] = [
     query: ['code', 'state', 'error', 'error_description'],
     body: false,
     redirects: true,
-    built: true,
     rows: [
       succeeds('the code and the state of a browser sign-in', 302, {
         before: startSignIn,
@@ -720,7 +716,6 @@ const ENDPOINTS: Endpoint[] = [
     query: ['pageSize', 'cursor'],
     body: false,
     redirects: false,
-    built: true,
     pages: { unasked: 100, largest: 100 },
     rows: [
       succeeds('every synced folder', 200, {
@@ -751,7 +746,6 @@ const ENDPOINTS: Endpoint[] = [
     query: ['folderId', 'pageSize', 'cursor'],
     body: false,
     redirects: false,
-    built: true,
     pages: { unasked: 20, largest: 50 },
     rows: [
       succeeds('the newest messages of every synced folder', 200, {
@@ -803,7 +797,6 @@ const ENDPOINTS: Endpoint[] = [
     query: [],
     body: false,
     redirects: false,
-    built: true,
     rows: [
       succeeds('one message with its body', 200, {
         shows: (answer, { variables }) => {
@@ -827,7 +820,6 @@ const ENDPOINTS: Endpoint[] = [
     query: [],
     body: true,
     redirects: false,
-    built: true,
     rows: [
       succeeds('mark as read', 200, marks(true)),
       succeeds('mark as unread', 200, marks(false)),
@@ -854,7 +846,6 @@ const ENDPOINTS: Endpoint[] = [
     query: [],
     body: true,
     redirects: false,
-    built: true,
     rows: [
       succeeds('send a new message', 202, {
         shows: (_answer, { world }, item) => {
@@ -900,7 +891,6 @@ const ENDPOINTS: Endpoint[] = [
     query: ['validationToken'],
     body: true,
     redirects: false,
-    built: true,
     rows: [
       succeeds('validation handshake', 200, {
         bodiless: true,
@@ -930,11 +920,27 @@ const ENDPOINTS: Endpoint[] = [
     query: [],
     body: false,
     redirects: false,
-    // Unit 5 builds it. Until then its path is one that the engine does not have.
-    built: false,
     rows: [
-      succeeds('the daily run', 200),
-      fails('UNAUTHENTICATED', NO_AUTHORIZATION),
+      succeeds('the daily run', 200, {
+        shows: (answer, { world }, item) => {
+          const { data, meta } = jsonOf(answer) as One;
+          // The engine of the stage holds one account, and its mailbox setup has completed.
+          const counts = { renewed: 1, recreated: 0, failed: 0, skipped: 0 };
+          expect(data).toEqual(counts);
+          expect(meta).toEqual({});
+          // The description gives the same four counts as its example.
+          const written = Object.entries(counts).map(([name, count]) => `"${name}": ${count}`);
+          expect(item.request.description).toContain(`\`{ ${written.join(', ')} }\``);
+          // The run was done, and it ended with its one line in the log (5.13).
+          expect(world.logged).toEqual([{ level: 'info', event: 'daily-run-finished', fields: counts }]);
+        },
+      }),
+      fails('UNAUTHENTICATED', NO_AUTHORIZATION, {
+        shows: (_answer, { world }) => {
+          // No run was started: not even its line is in the log.
+          expect(world.logged).toEqual([]);
+        },
+      }),
       fails('INTERNAL_ERROR', NO_STORE, { condition: 'the store is away' }),
     ],
   },
@@ -1065,6 +1071,16 @@ describe('the file of the collection', () => {
     expect(description.includes('(CONTRACT.md 8.5) are not written yet')).toBe(missing.length > 0);
   });
 
+  // Every endpoint of section 4 has its handler. While some had none, their requests and their
+  // folders said so, and such a note must not stay behind in a description.
+  test('says of no endpoint that it is not built', () => {
+    const text = fileText();
+
+    expect(text).not.toMatch(/not built/i);
+    expect(text).not.toMatch(/once the endpoint is built/i);
+    expect(text).not.toMatch(/until the endpoint is built/i);
+  });
+
   test('has a folder for each endpoint of section 4, and one for every other path', () => {
     expect(collection().item.map((folder) => folder.name)).toEqual([
       ...ENDPOINTS.map((endpoint) => endpoint.folder),
@@ -1147,38 +1163,18 @@ describe('the file of the collection', () => {
 
 /**
  * What the description of a request has to say, whatever its endpoint. An answer in the error
- * envelope is shown whole, and `expectAnswer` holds it against the engine's. An endpoint that is
- * not built has no answer to compare yet, so its requests give theirs in words, without a block
- * of JSON.
+ * envelope is shown whole, and `expectAnswer` holds it against the engine's.
  */
-function expectDescription(
-  row: Pick<Row, 'status' | 'code' | 'condition'>,
-  description: string,
-  built = true,
-): void {
+function expectDescription(row: Pick<Row, 'status' | 'code' | 'condition'>, description: string): void {
   // The answer that the contract gives the request: its status, with the name of the status.
   expect(description).toContain(`Expected response: **${row.status} ${STATUS_CODES[row.status]}**`);
   // A request that cannot cause its answer alone says so first.
   expect(description.startsWith('**Server-side condition** — ')).toBe(row.condition !== undefined);
-  // That the endpoint is not built, each request says itself: a reader may open one without its
-  // folder. What the request does is then said as something to come. Both leave with the fact.
-  expect(description.includes('is not built yet')).toBe(!built);
-  if (row.code !== 'UNAUTHENTICATED') {
-    expect(description.includes('Once the endpoint is built, the request does ')).toBe(!built);
-  }
-  if (!built) {
-    // Nothing answers yet that a block of JSON could be held against.
-    expect(description).not.toContain('```');
-  }
   if (row.code === null) {
     return;
   }
   if (row.status === 302) {
     expect(description).toContain(`#error=${row.code}`);
-    return;
-  }
-  if (!built) {
-    expect(description).toContain(`\`${row.code}\``);
     return;
   }
   const shown = shownAnswer(description) as { error: Record<string, unknown> };
@@ -1262,7 +1258,7 @@ function expectForm(endpoint: Endpoint, row: Row, item: Item): void {
   // A client that follows the redirect of a sign-in shows another page, and not the answer.
   expect(item.protocolProfileBehavior).toEqual(endpoint.redirects ? { followRedirects: false } : undefined);
 
-  expectDescription(row, request.description, endpoint.built);
+  expectDescription(row, request.description);
   if (row.condition !== undefined) {
     // Only the state of the engine tells the request from the happy path.
     const happy = requestNamed(endpoint.folder, row.sameAs ?? endpoint.rows[0].name);
@@ -1305,8 +1301,6 @@ describe.each(ENDPOINTS)('the folder "$folder"', (endpoint) => {
     expect(folder.item.map((item) => item.name)).toEqual(endpoint.rows.map((row) => row.name));
     expect(Object.keys(folder).sort()).toEqual(['description', 'item', 'name']);
     expect(folder.description.startsWith(`${endpoint.method} ${endpoint.path}\n\n`)).toBe(true);
-    // It says that its endpoint is not built yet while that is so, and no longer.
-    expect(folder.description.includes('is not built yet')).toBe(!endpoint.built);
     // The first request is a happy path, and the requests for the codes follow.
     expect(endpoint.rows[0].code).toBeNull();
   });
@@ -1314,22 +1308,6 @@ describe.each(ENDPOINTS)('the folder "$folder"', (endpoint) => {
   test.each(endpoint.rows)('"$name" has the form of the endpoint', (row) => {
     expectForm(endpoint, row, requestNamed(endpoint.folder, row.name));
   });
-
-  if (!endpoint.built) {
-    // The day the endpoint is built and has its line in the table of the function files, these
-    // tests fail. `built` then becomes true above, and the tests before this one fail until the
-    // notes have left the descriptions and the requests for the two codes show their answers.
-    test.each(endpoint.rows)('"$name" is answered 404 NOT_FOUND until the endpoint is built', async (row) => {
-      const item = requestNamed(endpoint.folder, row.name);
-      const stage = await stageFor(endpoint);
-
-      const answer = await send(stage, item);
-
-      expect(answer.status).toBe(404);
-      expect(jsonOf(answer)).toEqual({ error: { code: 'NOT_FOUND', message: 'No such route.', details: [] } });
-    });
-    return;
-  }
 
   test.each(endpoint.rows)('"$name" is answered as its name says', async (row) => {
     const item = requestNamed(endpoint.folder, row.name);
@@ -1345,7 +1323,7 @@ describe.each(ENDPOINTS)('the folder "$folder"', (endpoint) => {
 
     expectAnswer(row, item, answer);
     await row.shows?.(answer, stage, item);
-    if (row.code !== null && row.condition === undefined && endpoint.auth === 'jwt') {
+    if (row.code !== null && row.condition === undefined && endpoint.auth !== 'none') {
       // A request that the engine refuses by itself reaches nothing of Microsoft's: not Graph,
       // and not the endpoint that a token is renewed at.
       expect(stage.world.graph.requests).toHaveLength(askedOfGraph);
@@ -1515,6 +1493,28 @@ describe('the requests of the collection, sent as a user sends them', () => {
       `every request of the folders ${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]} ` +
         'is answered `401 UNAUTHENTICATED`, whatever its name says',
     );
+  });
+
+  // `cronSecret` is a variable that the file leaves empty. A request of the cron folder that is
+  // sent before it was filled in therefore does no daily run, whatever its name says.
+  test('no request does the daily run while the secret is as the file has it', async () => {
+    const stage = await stageFor({ auth: 'cronSecret' });
+    const stored = stage.world.stored();
+    const asked = [stage.world.graph.requests.length, stage.world.microsoft.requests.length];
+    stage.variables.set('cronSecret', VARIABLES.get('cronSecret') ?? '');
+    const requests = folderNamed(CRON_FOLDER).item;
+
+    const answers: Array<[string, number, string | undefined]> = [];
+    for (const item of requests) {
+      const answer = await send(stage, item);
+      const { error } = jsonOf(answer) as { error?: { code: string } };
+      answers.push([item.name, answer.status, error?.code]);
+    }
+
+    expect(answers).toEqual(requests.map((item) => [item.name, 401, 'UNAUTHENTICATED']));
+    expect(answers.length).toBeGreaterThan(1);
+    expect([stage.world.graph.requests.length, stage.world.microsoft.requests.length]).toEqual(asked);
+    expect(stage.world.stored()).toBe(stored);
   });
 
   // The address to send to is a variable that the file leaves unset, so that a request that is

@@ -42,7 +42,7 @@ import type { Handlers } from '../../src/handlers';
 /** The root of the repository. */
 export const ROOT = join(__dirname, '..', '..');
 
-/** The files of `api/` up to this unit (8.5), and the handler that each one exports. */
+/** The files of `api/` (8.5), and the handler that each one exports. */
 export const FUNCTION_FILES: ReadonlyArray<readonly [file: string, handler: keyof Handlers]> = [
   ['api/v1/auth/microsoft/login.ts', 'login'],
   ['api/v1/auth/microsoft/callback.ts', 'callback'],
@@ -51,6 +51,7 @@ export const FUNCTION_FILES: ReadonlyArray<readonly [file: string, handler: keyo
   ['api/v1/messages/item.ts', 'message'],
   ['api/v1/folders.ts', 'folders'],
   ['api/webhook/graph.ts', 'webhook'],
+  ['api/cron/maintenance.ts', 'cron'],
 ];
 
 /**
