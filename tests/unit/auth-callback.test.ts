@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import crypto, { createHash, createHmac, randomBytes } from 'node:crypto';
 
 import { createCallbackHandler } from '../../src/auth/callback';
 import type { Stores } from '../../src/handlers';
@@ -502,6 +502,29 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(world.graph.requests).toEqual([]);
       expect(world.accounts.rows()).toEqual([]);
       expect(world.handedOver).toEqual([]);
+    });
+
+    test('the state is compared in constant time', async () => {
+      const world = createApiWorld();
+      const attempt = await begin(world);
+      const sent = `${attempt.state}x`;
+      const compared = jest.spyOn(crypto, 'timingSafeEqual');
+
+      const response = await world.callback({ code: attempt.code, state: sent }, attempt.cookie);
+
+      expectError(response, 'OAUTH_STATE_INVALID');
+      // Both texts are hashed, and the two digests are what is compared: no difference ends the
+      // comparison early, not even the one in length that these two have.
+      const digest = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+      const hex = (bytes: ArrayBufferLike | NodeJS.ArrayBufferView): string =>
+        (ArrayBuffer.isView(bytes)
+          ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : Buffer.from(bytes)
+        ).toString('hex');
+      expect(compared.mock.calls.map(([one, other]) => [hex(one), hex(other)])).toContainEqual([
+        digest(attempt.state),
+        digest(sent),
+      ]);
     });
 
     test('a wrong state is refused before an error of Microsoft is looked at', async () => {

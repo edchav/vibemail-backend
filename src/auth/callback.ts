@@ -16,7 +16,7 @@
  * the callback in its function file and answers with JSON. Here the logic is in `src/` (8.5),
  * and every outcome is a redirect to the UI (D21).
  */
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 
 import type { AccountStore, SignIn } from '../db/accounts';
 import type { FolderStore } from '../db/folders';
@@ -24,6 +24,7 @@ import type { MessageStore } from '../db/messages';
 import type { SyncStateStore } from '../db/sync-states';
 import type { WebhookDeliveryStore } from '../db/webhook-deliveries';
 import { afterTheAnswer } from '../middleware/background';
+import { sameText } from '../middleware/constant-time';
 import { noSuchRoute } from '../middleware/error';
 import type { Handler } from '../middleware/error';
 import { issueJwt } from '../middleware/jwt';
@@ -78,15 +79,6 @@ type Outcome =
 const ERROR_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 /** How much of Microsoft's description of an error the log keeps. */
 const LONGEST_DESCRIPTION = 300;
-
-/**
- * Whether two texts are the same, in a time that does not depend on where they differ. Both are
- * hashed first, so that neither their length nor their content decides how long this takes.
- */
-function sameText(one: string, other: string): boolean {
-  const digest = (text: string): Buffer => createHash('sha256').update(text, 'utf8').digest();
-  return timingSafeEqual(digest(one), digest(other));
-}
 
 export function createCallbackHandler(options: CallbackOptions): Handler {
   const log = options.log ?? consoleLog;
