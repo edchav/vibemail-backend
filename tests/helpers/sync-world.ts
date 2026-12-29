@@ -93,6 +93,30 @@ export function lookInto(world: SyncWorld): SyncLook {
   };
 }
 
+/** The first sign-in of the world's account, and the catch-up that follows it (5.3). */
+export async function signInAndCatchUp(world: SyncWorld): Promise<void> {
+  await world.sync().setUpMailbox();
+  expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+}
+
+/** The id of the subscription that the store holds for the account. */
+export function storedSubscription(look: SyncLook): string {
+  const id = look.state().subscription_id;
+  if (id === null) {
+    throw new Error('The account has no subscription in the store.');
+  }
+  return id;
+}
+
+/** Microsoft no longer honours the account's grant, and the engine knows it (3.3). */
+export async function needNewSignIn(world: SyncWorld): Promise<void> {
+  const stored = await world.accounts.getTokens(world.accountId);
+  if (stored === null) {
+    throw new Error('The account is not in the store.');
+  }
+  expect(await world.accounts.markReauthRequired(world.accountId, stored.updatedAt)).toBe(true);
+}
+
 /** What a delivery holds for an account when all its items name messages that changed (5.8). */
 export const changed = (...messageIds: string[]): Notifications => ({
   messageIds,

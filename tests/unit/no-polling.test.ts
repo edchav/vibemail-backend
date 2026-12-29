@@ -326,6 +326,32 @@ describe('no polling (5.10)', () => {
       }),
     TIME_LIMIT_MS,
   );
+
+  it(
+    'does not come back by itself after a daily run, whether the run went well or failed (5.13)',
+    () =>
+      quietDayAfter(async (helpers, world) => {
+        const { first, second } = world;
+        await signIn(helpers, world);
+        // The first account has a quiet day. Graph is away for the second: each of its steps
+        // fails after its tries, with the waits between them (3.4).
+        const back = second.graph.intercept(() => ({
+          status: 503,
+          body: helpers.graphError('ServiceUnavailable'),
+        }));
+
+        const went = await helpers.throughTheWaits(first.sync().runDailySteps());
+        const failed = await helpers.throughTheWaits(second.sync().runDailySteps());
+        back();
+
+        expect(went).toEqual({ status: 'renewed' });
+        expect(failed.status).toBe('failed');
+        // Nothing is left requested: the next try for the account is the run of the next day,
+        // which Vercel starts.
+        expect(helpers.lookInto(second).state().catch_up_requested_at).toBeNull();
+      }),
+    TIME_LIMIT_MS,
+  );
 });
 
 describe('the timers that the engine makes (5.10)', () => {

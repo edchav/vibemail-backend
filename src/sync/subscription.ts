@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { grantHasEnded, timeNow } from './work';
-import type { Work } from './work';
+import type { SubscriptionOutcome, Work } from './work';
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
@@ -89,7 +89,7 @@ async function createSubscription(work: Work, gone: string[]): Promise<void> {
         now: timeNow(),
       });
       if (stored) {
-        work.subscriptionIsFresh = true;
+        work.freshSubscription = 'created';
         return;
       }
 
@@ -108,7 +108,9 @@ async function createSubscription(work: Work, gone: string[]): Promise<void> {
       const other = await work.mailbox.renewWatch(held);
       if (other.status === 'renewed') {
         await work.syncStates.storeSubscriptionExpiry(accountId, held, other.watch.expiresAt);
-        work.subscriptionIsFresh = true;
+        // The account had no live one when this work began, and the one it holds now was
+        // created since, by other work.
+        work.freshSubscription = 'created';
         await stopQuietly(work, watch.id);
         return;
       }
@@ -167,21 +169,26 @@ export async function replaceSubscription(work: Work, goneId: string): Promise<v
  * or created the subscription already. The store is read all the same: what this unit of work
  * did spares a renewal and never a subscription, because other work may have deleted the one it
  * made, and failed before it had a new one.
+ *
+ * It returns what was done, for the counts of the daily run (5.13): the stored subscription was
+ * extended, or the account got one that was created anew. When the renewal is left out, that
+ * is what this unit of work did before.
  */
-export async function renewSubscription(work: Work): Promise<void> {
+export async function renewSubscription(work: Work): Promise<SubscriptionOutcome> {
   const { id, live } = await stateOf(work);
   if (id === null || !live) {
     await createSubscription(work, id === null ? [] : [id]);
-    return;
+    return 'created';
   }
-  if (work.subscriptionIsFresh) {
-    return;
+  if (work.freshSubscription !== null) {
+    return work.freshSubscription;
   }
   const renewed = await work.mailbox.renewWatch(id);
   if (renewed.status === 'gone') {
     await replaceSubscription(work, id);
-    return;
+    return 'created';
   }
   await work.syncStates.storeSubscriptionExpiry(work.accountId, id, renewed.watch.expiresAt);
-  work.subscriptionIsFresh = true;
+  work.freshSubscription = 'renewed';
+  return 'renewed';
 }
