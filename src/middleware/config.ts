@@ -24,7 +24,7 @@ export interface Config {
   microsoft: GraphAuthConfig;
   /** `GRAPH_WEBHOOK_URL`: the full public address of the webhook (5.4). */
   webhookUrl: string;
-  /** `CRON_SECRET`: what Vercel sends to the cron endpoint (4.9). */
+  /** `CRON_SECRET`: what Vercel sends to the cron endpoint in a header (4.9). It is in ASCII. */
   cronSecret: string;
   /** `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`: for the code in `src/db/` alone. */
   database: { url: string; serviceRoleKey: string };
@@ -59,6 +59,8 @@ const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 // An address as it is written: in the characters of ASCII that can be seen, so without any
 // white space. A host in other letters is written in its `xn--` form.
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
+// What a header carries as it is written: the same characters, and spaces between them.
+const HEADER_TEXT = /^[\x20-\x7e]+$/;
 
 /**
  * The value of a required variable. An empty value is no value, and a value with white space
@@ -179,6 +181,13 @@ export function readConfig(env: Env): Config {
   }
 
   const cronSecret = required(env, 'CRON_SECRET');
+  // Vercel sends the secret in the `Authorization` header (4.9). What arrives there of a
+  // character outside ASCII depends on how the sender writes it and how the runtime reads it,
+  // and neither has been seen. So the secret has to be in ASCII, which a header carries as it
+  // is written.
+  if (!HEADER_TEXT.test(cronSecret)) {
+    throw new Error('CRON_SECRET must be written in ASCII.');
+  }
   if (cronSecret.length < CRON_SECRET_MIN_LENGTH) {
     throw new Error(`CRON_SECRET must have at least ${CRON_SECRET_MIN_LENGTH} characters.`);
   }

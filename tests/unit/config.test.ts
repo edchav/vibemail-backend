@@ -78,6 +78,15 @@ describe('readConfig (8.1)', () => {
     expect(readConfig(testEnv({ CRON_SECRET: 'sixteen-letters!' })).cronSecret).toBe('sixteen-letters!');
   });
 
+  // Vercel sends the secret in a header (4.9), and a header carries these as they are written.
+  test('a CRON_SECRET may hold every character of ASCII that can be seen, and spaces inside', () => {
+    const visible = Array.from({ length: 0x7e - 0x21 + 1 }, (_, at) => String.fromCharCode(0x21 + at)).join('');
+    const spaced = 'four words of secret';
+
+    expect(readConfig(testEnv({ CRON_SECRET: visible })).cronSecret).toBe(visible);
+    expect(readConfig(testEnv({ CRON_SECRET: spaced })).cronSecret).toBe(spaced);
+  });
+
   test('ignores a variable that the engine does not read', () => {
     const config = readConfig(testEnv({ GRAPH_WEBHOOK_CLIENT_STATE: 'a-fixed-value', PATH: '/bin' }));
 
@@ -236,6 +245,15 @@ describe('readConfig (8.1)', () => {
       'MICROSOFT_REDIRECT_URI must be an http or https address that ends in /api/v1/auth/microsoft/callback.',
     ],
     ['CRON_SECRET', 'fifteen-letters', 'CRON_SECRET must have at least 16 characters.'],
+    // Outside ASCII: a letter with an accent, letters of another script, signs that take two
+    // units each, a control character above ASCII, a line separator. A `Request` refuses a
+    // header with a character above U+00FF, and what arrives of the others depends on the
+    // sender. Only ASCII is sure to reach the comparison as it is written.
+    ['CRON_SECRET', 'pässwörd-sixteen-x', 'CRON_SECRET must be written in ASCII.'],
+    ['CRON_SECRET', '秘密'.repeat(8), 'CRON_SECRET must be written in ASCII.'],
+    ['CRON_SECRET', '🔑'.repeat(8), 'CRON_SECRET must be written in ASCII.'],
+    ['CRON_SECRET', 'sixteen\u0085letters-and-more', 'CRON_SECRET must be written in ASCII.'],
+    ['CRON_SECRET', 'sixteen\u2028letters-and-more', 'CRON_SECRET must be written in ASCII.'],
     ['SUPABASE_URL', 'the-test-project', 'SUPABASE_URL must be an http or https address.'],
     ['SUPABASE_URL', 'postgres://db.example.com', 'SUPABASE_URL must be an http or https address.'],
     [
