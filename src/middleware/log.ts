@@ -6,7 +6,8 @@
  */
 import { ProviderError } from '../types/provider';
 
-export type LogLevel = 'warn' | 'error';
+/** `info` is for what is no failure: the one line that the daily run ends with (5.13). */
+export type LogLevel = 'info' | 'warn' | 'error';
 export type LogFields = Record<string, string | number | boolean | null>;
 /** A handler takes its log as an argument, so that a test can read what was written (7.2). */
 export type Log = (level: LogLevel, event: string, fields?: LogFields) => void;
@@ -15,8 +16,10 @@ export const consoleLog: Log = (level, event, fields = {}) => {
   const line = JSON.stringify({ event, ...fields });
   if (level === 'error') {
     console.error(line);
-  } else {
+  } else if (level === 'warn') {
     console.warn(line);
+  } else {
+    console.info(line);
   }
 };
 

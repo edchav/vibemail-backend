@@ -7,6 +7,7 @@ import { ProviderError } from '../../src/types/provider';
 
 describe('the log on the console', () => {
   test('writes a warning as one line of JSON', () => {
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
@@ -16,9 +17,11 @@ describe('the log on the console', () => {
       ['{"event":"webhook-item-dropped","reason":"unknown-subscription","items":2}'],
     ]);
     expect(error).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
   });
 
   test('writes an error to the error stream', () => {
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
@@ -26,6 +29,22 @@ describe('the log on the console', () => {
 
     expect(error.mock.calls).toEqual([['{"event":"request-failed","failure":"Error"}']]);
     expect(warn).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  // What is no failure: the one line that the daily run ends with (5.13).
+  test('writes an ordinary event as one line of JSON, and as no warning', () => {
+    const info = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    consoleLog('info', 'daily-run-finished', { renewed: 1, recreated: 0, failed: 0, skipped: 0 });
+
+    expect(info.mock.calls).toEqual([
+      ['{"event":"daily-run-finished","renewed":1,"recreated":0,"failed":0,"skipped":0}'],
+    ]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
   });
 
   test('writes an event that has no fields', () => {
