@@ -221,6 +221,58 @@ export function describeAccountStore(
       expect(await store.getTokens(unknown)).toBeNull();
     });
 
+    // A shared database holds the accounts of other runs as well, so these look at their own.
+    test('lists the id of every account, whatever its status', async () => {
+      const active = await signedIn();
+      const lapsed = await signedIn();
+      await store.markReauthRequired(lapsed.signIn.accountId, lapsed.updatedAt);
+
+      const ids = await store.listIds();
+
+      const own = [active.signIn.accountId, lapsed.signIn.accountId];
+      expect(ids.filter((id) => own.includes(id)).sort()).toEqual([...own].sort());
+    });
+
+    test('lists an account once, however often it has signed in or its tokens were stored', async () => {
+      const { signIn } = await signedIn();
+      await store.saveSignIn({ ...signIn, tokenCacheCiphertext: 'v1.sealed-later' });
+      await store.updateAccountTokens(signIn.accountId, {
+        tokenCacheCiphertext: 'v1.sealed-by-a-refresh',
+        grantedScopes: signIn.grantedScopes,
+      });
+
+      const ids = await store.listIds();
+
+      expect(ids.filter((id) => id === signIn.accountId)).toEqual([signIn.accountId]);
+      // And no other account twice.
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    test('lists the ids in ascending order, whatever the order in which the accounts signed in', async () => {
+      // The last one to sign in has the lowest id: a list in the order of the sign-ins would
+      // be the wrong way round.
+      const descending: string[] = Array.from({ length: 5 }, () => randomUUID())
+        .sort()
+        .reverse();
+      for (const accountId of descending) {
+        await signedIn({ accountId });
+      }
+
+      const ids = await store.listIds();
+
+      expect(ids.filter((id) => descending.includes(id))).toEqual([...descending].reverse());
+      expect(ids).toEqual([...ids].sort());
+    });
+
+    test('listing the ids changes nothing of an account', async () => {
+      const { signIn } = await signedIn();
+      const before = await store.getTokens(signIn.accountId);
+
+      await store.listIds();
+
+      expect(await store.getTokens(signIn.accountId)).toEqual(before);
+    });
+
     test('a write to one account leaves every other account as it was', async () => {
       const first = await signedIn({ tokenCacheCiphertext: 'v1.sealed-for-the-first' });
       const second = await signedIn({ tokenCacheCiphertext: 'v1.sealed-for-the-second' });

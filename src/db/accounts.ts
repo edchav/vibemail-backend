@@ -1,6 +1,6 @@
 /**
- * The account store: the part of the `accounts` table that sign-in and the token layer use
- * (CONTRACT.md 6.5). Server code reaches the table only through this interface (7.2). The
+ * The account store: the part of the `accounts` table that sign-in, the token layer and the
+ * daily run use (CONTRACT.md 6.5). Server code reaches the table only through this interface (7.2). The
  * in-memory version is in `accounts.memory.ts`. The version on Supabase comes with the
  * `accounts` table, and has to pass the same tests (`tests/helpers/account-store-suite.ts`).
  *
@@ -83,6 +83,22 @@ export interface AccountStore {
    * came after it (3.3). Returns whether the row was changed.
    */
   markReauthRequired(accountId: string, seenUpdatedAt: string): Promise<boolean>;
+
+  /**
+   * The id of every account, whatever its status, in ascending order. The daily run goes
+   * through them (5.13). It asks for the state of an account when that account's turn comes,
+   * because the state can have changed by then.
+   *
+   * The Supabase client returns at most 1,000 rows of a `select`, and does not say that it has
+   * cut off the rest (6.7). On Supabase this is therefore read in pages, ordered by `id`, each
+   * page from the last id of the one before, until a page comes back empty. A page that is
+   * shorter than was asked for is no sign of the end: the 1,000 are a setting of the project,
+   * which can be lower than the size of a page. A page names the one column, so that no sealed
+   * token is read. When a page cannot be read, the list is not returned as far as it got: the
+   * method rejects, because a list that ends early would let the daily run pass accounts over
+   * without a word.
+   */
+  listIds(): Promise<string[]>;
 }
 
 /** The part of the account store that the token layer works with (3.3, 7.6). */

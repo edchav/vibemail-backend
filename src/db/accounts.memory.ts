@@ -88,6 +88,10 @@ export function createInMemoryAccountStore(): InMemoryAccountStore {
       return true;
     },
 
+    async listIds(): Promise<string[]> {
+      return [...rows.keys()].sort();
+    },
+
     rows(): AccountRow[] {
       return [...rows.values()].map((row) => ({ ...row }));
     },
