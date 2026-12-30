@@ -1,0 +1,7 @@
+# Local state of the Supabase CLI, such as which project this working tree is linked to.
+.temp/
+
+# Files of secrets (CONTRACT.md 7.4).
+.env
+.env.*
+!.env.example
