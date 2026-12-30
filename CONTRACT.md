@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.4, 2026-12-28. It adds one decision of the owner to version 1.3: `vercel.json` names the install command, `npm install` (D32). What the engine does has not changed.
+Version 1.5, 2026-12-30. It adds four decisions of the owner to version 1.4 (D33 to D36). One changes what the engine does: the endpoints that take a JWT now send `Cache-Control: no-store` (D34). The others settle what the text left open or said in two ways, and the engine already did it so.
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D32) are the owner's decisions.
+- (D1) to (D36) are the owner's decisions.
 
 ## Contents
 
@@ -221,9 +221,11 @@ Four routes cannot carry a user's JWT:
 | Webhook (4.8) | Microsoft calls it and sends no credentials. | `clientState` |
 | Cron endpoint (4.9) | Vercel calls it. | `CRON_SECRET` |
 
-**The sign-in cookie.** The engine sets one cookie, `vm_oauth`, and it lives for one sign-in attempt. The login route sets it and the callback clears it. It holds `state`, the PKCE `code_verifier` and `nonce`, signed like the JWT above but with `aud` `vibemail-oauth`, so that neither can stand in for the other. Its attributes are `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api/v1/auth/microsoft` and `Max-Age=600`. `Secure` is left out only when `MICROSOFT_REDIRECT_URI` starts with `http://localhost`. A cookie that is missing, expired or fails its signature is treated as absent.
+**The sign-in cookie.** The engine sets one cookie, `vm_oauth`, and it lives for one sign-in attempt. The login route sets it and the callback clears it. It holds `state`, the PKCE `code_verifier` and `nonce`, signed like the JWT above but with `aud` `vibemail-oauth`, so that neither can stand in for the other. Its attributes are `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api/v1/auth/microsoft` and `Max-Age=600`. `Secure` is left out only when the scheme of `MICROSOFT_REDIRECT_URI` is `http` and its host is exactly `localhost`, with any port and in upper or lower case. A cookie that is missing, expired or fails its signature is treated as absent.
 
 **Cross-origin calls.** The UI runs on its own origin, so the browser asks the engine for permission first. On the endpoints that take a JWT, the engine allows exactly one origin, the origin of `FRONTEND_URL`. It allows the methods `GET`, `POST` and `PATCH` and the headers `Authorization` and `Content-Type`, exposes `Retry-After`, and does not allow credentials, because these endpoints use no cookie. The responses that report an error carry the same headers, so the UI can read the error's code. A preflight request (`OPTIONS`) is answered `204` without a JWT and without touching the store. **(A30)**
+
+**Caching.** Every response of the endpoints that take a JWT carries `Cache-Control: no-store`, the ones that report an error and the preflight included. Neither the browser nor anything between it and the engine then keeps a copy of the user's mail. (D34)
 
 Because the browser never attaches a JWT by itself, another site cannot make a user's browser act on the API. The risk lies elsewhere: a script that runs inside the UI's page can read the JWT. That is why the UI must never insert a message's HTML into its own document (4.6).
 
@@ -251,7 +253,7 @@ Because the browser never attaches a JWT by itself, another site cannot make a u
 - **Scopes must be spelled as Microsoft returned them.** MSAL finds a cached access token only when the scopes it is asked for match the ones in the token response as text. If the response says `https://graph.microsoft.com/Mail.Read` and the engine asks for `Mail.Read`, MSAL finds nothing and refreshes on every single call, without an error. So the engine stores the scopes of the last token response in `accounts.granted_scopes` and asks with those.
 - **Two refreshes at once** in different units of work are safe, because Microsoft does not revoke the previous refresh token when it issues a new one. The last write wins.
 - **Graph `401`.** The token layer refreshes once with `forceRefresh`, and the Graph call is repeated once. A second `401` is treated like a failed refresh.
-- **Failed refresh.** Microsoft no longer honours the grant when MSAL throws an `InteractionRequiredAuthError`, when it throws a `ServerError` whose `errorCode` is `invalid_grant`, or when the stored cache holds no account. The engine then sets the account's status to `reauth_required` and clears `token_cache_ciphertext`, and the request fails with `401 REAUTH_REQUIRED`. It makes this change only if nobody else has written the row in the meantime: its `updated_at` must be the one this unit of work last read or wrote. A failed refresh that was already under way therefore cannot undo a sign-in that has just succeeded.
+- **Failed refresh.** Microsoft no longer honours the grant when MSAL throws an `InteractionRequiredAuthError`, when it throws a `ServerError` whose `errorCode` is `invalid_grant`, or when the stored cache holds no account. The engine then sets the account's status to `reauth_required` and clears `token_cache_ciphertext`, and the request fails with `401 REAUTH_REQUIRED`. It makes this change only if nobody else has written the row in the meantime: its `updated_at` must be the one this unit of work last read or wrote. A failed refresh that was already under way therefore cannot undo a sign-in that has just succeeded. If the store fails while the engine makes this change, the request fails with `500 INTERNAL_ERROR`, like any other store failure. The account is then not marked, and the next request that needs a new token finds the grant ended again. (D33)
 - **Any other failure of a token request** is `502 PROVIDER_UNAVAILABLE` and leaves the account unchanged. That includes a wrong client secret (`invalid_client`), which MSAL also reports as a `ServerError`. If the stored cache cannot be read, decrypted or saved, the answer is `500 INTERNAL_ERROR`, and the account is left unchanged as well.
 - **Time limit.** MSAL's own HTTP client waits without a limit. The engine therefore gives MSAL a network client that stops after 10 seconds (3.4).
 
@@ -269,7 +271,7 @@ Because the browser never attaches a JWT by itself, another site cannot make a u
 - Each request to Graph or the token endpoint times out after 10 seconds. **(A20)**
 - One unit of work (3.3) never has more than four Graph requests in flight, which is Microsoft's limit for one app and one mailbox. Units of work that overlap can exceed it together. Graph then answers `429`, and the rules below apply.
 - While serving a request from the UI (4.2 to 4.4, 4.6, 4.7) the engine does not retry a Graph call, apart from the single retry after a `401`.
-- Background work, the daily run and the mailbox work inside the callback try a Graph call, with the token request it may need, up to 3 times on `429`, `5xx`, a network error or a timeout. They wait for `Retry-After` when Graph sends it, and otherwise 1 second, then 2. **(A20)**
+- Background work, the daily run and the mailbox work inside the callback try a Graph call, with the token request it may need, up to 3 times on `429`, `5xx`, a network error or a timeout, and when Microsoft refuses the token request for another reason than an ended grant (3.3). They wait for `Retry-After` when Graph sends it, and otherwise 1 second, then 2. When `Retry-After` asks for more than 60 seconds, the call fails at once and is not tried again. **(A20)**
 - Graph errors are mapped by HTTP status and `error.code`, never by message text. For requests from the UI:
 
   | Graph answers | The engine returns |
@@ -294,7 +296,7 @@ These are all the codes a JSON response can carry. The callback's codes travel i
 
 | Status | `error.code` | Meaning | What the caller does |
 |---|---|---|---|
-| 400 | `VALIDATION_ERROR` | The request failed schema validation. `details` lists each problem. | Fix the request. |
+| 400 | `VALIDATION_ERROR` | The request failed schema validation. `details` lists the problems. For a send, 4.3 limits how many. | Fix the request. |
 | 400 | `PROVIDER_REJECTED` | Graph refused a request that passed the engine's validation, for example a recipient it will not accept. | Change the input. Do not retry unchanged. |
 | 401 | `UNAUTHENTICATED` | No valid JWT. On the cron endpoint: not the right secret. | Send the browser to the login route. |
 | 401 | `REAUTH_REQUIRED` | The JWT is valid, but Microsoft no longer honours the account's grant. | Send the browser to the login route and sign in with the same Microsoft account. |
@@ -492,6 +494,8 @@ Sends a new message from the account through Graph. New messages only: no replie
 | Recipient `name` | string | No | At most 256 characters |
 | All recipients together | | | At most 500 |
 | Whole request body | | | At most 1 MB, otherwise `413` |
+
+A request that breaks these rules is answered `400 VALIDATION_ERROR`, except where the table says `413`, and `details` lists each problem, with two limits. After 100 problems it ends with one more item, which says that there are more. And when there are more than 500 recipients in all, it names that limit and does not look at the recipients one by one.
 
 **Behaviour.** The engine sends one request to Graph and passes on the result:
 
@@ -749,7 +753,7 @@ Response: **`200 OK`**, `Content-Type: text/plain; charset=utf-8`, and a body th
 
 The engine uses `subscriptionId`, `clientState` and `resourceData.id`. It ignores every other property, including `changeType` (5.8).
 
-**Request, form 3: lifecycle events.** The same outer shape. An item is a lifecycle event when it has the property `lifecycleEvent`.
+**Request, form 3: lifecycle events.** The same outer shape. An item is a lifecycle event when it has the property `lifecycleEvent` with a value other than `null`. With `null` it is a change notification.
 
 ```json
 {
@@ -765,7 +769,7 @@ The engine uses `subscriptionId`, `clientState` and `resourceData.id`. It ignore
 }
 ```
 
-`lifecycleEvent` is `reauthorizationRequired`, `subscriptionRemoved` or `missed`. An item with any other value is ignored and logged.
+`lifecycleEvent` is `reauthorizationRequired`, `subscriptionRemoved` or `missed`. An item with any other value but `null` is ignored and logged.
 
 One request can carry items for several subscriptions. The engine decides for each item by itself which of the two it is.
 
@@ -1016,9 +1020,9 @@ The claim keeps two catch-ups from loading the same folders at once. Its 5 minut
 
 **What a delta round does not see.** The baseline is filtered by `synced_from`. For a message that is older, which the mirror holds because it was moved into the folder, Graph reports only that it was read, marked unread, or has left the folder. If the notification of any other change is lost, such as a flag or a category, the mirror shows the old value until the message changes again.
 
-**Lost baseline.** If Graph answers a folder's delta link with `410 Gone`, or with an error whose code is `syncStateNotFound`, the folder is loaded afresh: fetch its 50 newest messages (5.6, step 1, without writing them yet); put them in place of the folder's messages and set `synced_from`, in one transaction, with `replace_folder_messages` (6.8); then build and store a new baseline (5.6, steps 2 and 3). Until that is done the folder keeps its old link, so if the work is cut off, the next catch-up gets the same answer and loads the folder again.
+**Lost baseline.** If Graph answers a folder's delta link with `410 Gone`, or with an error whose code is `syncStateNotFound`, whatever its status, `404` included, only the link is lost. The folder is loaded afresh: fetch its 50 newest messages (5.6, step 1, without writing them yet); put them in place of the folder's messages and set `synced_from`, in one transaction, with `replace_folder_messages` (6.8); then build and store a new baseline (5.6, steps 2 and 3). Until that is done the folder keeps its old link, so if the work is cut off, the next catch-up gets the same answer and loads the folder again. If this loading shows that the folder no longer exists, the next rule applies and it is deleted. (D35)
 
-**Folder gone.** If Graph answers `404` for a folder during folder setup or a delta round, and not with a mailbox code (3.4), the folder no longer exists: delete its row, and its messages go with it.
+**Folder gone.** If Graph answers `404` for a folder during folder setup, a delta round or the loading after a lost baseline, and neither with a mailbox code (3.4) nor, for a delta link, with `syncStateNotFound`, the folder no longer exists: delete its row, and its messages go with it.
 
 **No polling.** A catch-up runs only after one of the events in the table above. Nothing asks Graph for messages on a schedule. The daily run (5.13) renews subscriptions and refreshes the folder tree, which Graph cannot push. It reads messages only when a catch-up has been requested.
 
@@ -1613,8 +1617,12 @@ None of these is built, and none is needed for the acceptance criteria.
 | D30 | TypeScript 7 is the only TypeScript version. `ts-jest` does not run on it, so `@swc/jest` compiles the tests. It does not check types, so the type check covers `tests/` as well, through a `tsconfig.test.json` like the one in the course's project. (7.7) |
 | D31 | Vercel runs no build script. `buildCommand` is empty in `vercel.json`, as in the course's project, and the `build` script in `package.json` is for local use. (8.5) |
 | D32 | `vercel.json` names the install command, `npm install`, as in the course's project. Vercel runs the same command by itself where there is a `package-lock.json`, so a deployment installs as before. (8.5) |
+| D33 | When the store fails while the engine marks an account whose grant has ended, the answer is `500 INTERNAL_ERROR` and not `401 REAUTH_REQUIRED`. Every store failure then has the same answer, and the user is not sent to a sign-in that needs the same store. Nothing is lost, because the next request that needs a new token finds the grant ended again. (3.3) |
+| D34 | Every response of the endpoints that take a JWT carries `Cache-Control: no-store`, so no cache keeps mail. (3.2) |
+| D35 | A delta link that Graph answers with `syncStateNotFound` is only a lost link, also with the status `404`: the folder is loaded again, and it is deleted when that shows that it is gone. (5.10) |
+| D36 | Seven places were worded as the engine works: a `lifecycleEvent` of `null` (4.8); no wait for a `Retry-After` of more than 60 seconds, and another try after a refused token request (3.4); the two limits of `details` (4.3); and the host `localhost`, in any case and to the letter, for a cookie without `Secure` (3.2). |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, and D33 to D36 on 2026-12-30.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1639,7 +1647,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 | A17 | "Clean and sequential" means linear history, the server session's commits before the `schema` branch's, later fixes last, and Conventional Commits from unit 1 on. A push deploys nothing. | Squash each branch into one commit; rewrite the commits made before the build; let Vercel deploy every push to `main`. | It keeps each step reviewable and makes the sequencing rule visible in the log. The server session commits to `main`, so automatic deployments would reach production without the owner's approval. | 7.4, 8.5 |
 | A18 | The local live check runs under `vercel dev` with a tunnel. The deployed check proves only that the API is reachable and closed to strangers, and that the schedule is active. | Run the whole live check against the deployment. | The owner asked for a local live check, and for the deployment to be reachable. | 2.3, 2.4 |
 | A19 | Statuses `413`, `429`, `502` and `504` are used for provider failures. | Fold them into `400` and `500`. | The UI needs to tell "wait and retry" from "broken". | 3.5, 3.6 |
-| A20 | Limits: 10-second timeouts, 3 attempts for background requests, subject 255 characters, 500 recipients, 1 MB send body. | Other values. | 500 recipients is Exchange Online's per-message limit. The rest are conservative starting points. | 3.4, 4.3 |
+| A20 | Limits: 10-second timeouts, 3 attempts for background requests, no wait of more than 60 seconds between them, subject 255 characters, 500 recipients, 1 MB send body. | Other values. | 500 recipients is Exchange Online's per-message limit. The rest are conservative starting points. | 3.4, 4.3 |
 | A21 | The folder tree is refreshed during setup, in every catch-up, when a notification names an unknown folder, and once a day. | A refresh endpoint for the UI; refreshing every few minutes. | Graph cannot push folder changes. These triggers catch new folders as soon as mail lands in them, and the daily run already exists. A rename can take up to a day to show. | 5.5 |
 | A22 | Folders reach the UI as a flat list of the synced folders, with `syncedAt` and without counts, up to 100 on a page and ordered by `id`. The message list takes an optional `folderId`. | A nested tree; counts from Graph; one list endpoint per folder; order by name. | A flat list with parent ids is the simplest thing a tree can be built from. Graph's counts would go stale, because folders have no notifications. In an order by name, a folder renamed between two pages could be missed or appear twice. | 4.2, 4.7 |
 | A23 | "The owner's own folders" means: every folder under the root that is not hidden and is not one of 14 named system folders or inside one. | List the user's folders by hand; a pick list. | It needs no configuration and follows the folder tree as it changes. | 5.1 |
