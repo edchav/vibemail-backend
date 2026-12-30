@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm install",
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "git": { "deploymentEnabled": false },
+  "rewrites": [
+    { "source": "/webhook/graph", "destination": "/api/webhook/graph" },
+    { "source": "/api/v1/messages/:id", "destination": "/api/v1/messages/item" },
+    { "source": "/(.*)", "destination": "/api/not-found" }
+  ],
+  "schedules": {
+    "maintenance": { "schedule": "0 3 * * *", "path": "/api/cron/maintenance" }
+  }
+}

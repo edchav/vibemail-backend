@@ -3,3 +3,11 @@ node_modules
 dist/
 .vercel/
 EOF
+.vercel
+# Written by the Postman app. Its environment file can hold secrets.
+/.postman/
+/postman/
+/docs/VibeMail API/
+# Files that hold secrets, such as .env.local (CONTRACT.md 7.4, 8.1).
+.env.*
+!.env.example

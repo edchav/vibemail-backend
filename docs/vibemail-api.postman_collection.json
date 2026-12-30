@@ -1,0 +1,2332 @@
+{
+  "info": {
+    "name": "VibeMail API",
+    "description": "Requests for every endpoint of the VibeMail Engine, the backend that mirrors an Outlook.com mailbox (CONTRACT.md, section 4). Each endpoint has a folder with one or more happy paths and one request for each error code that the section gives it. The folders are in the order in which they are needed: the sign-in first. A last folder holds the answer to any other path or method.\n\n**No endpoint is served yet.** The answers that the descriptions show are those of the engine's handlers, as its tests call them. The function files that put the handlers behind their paths (CONTRACT.md 8.5) are not written yet, so the requests of the folders 4.1 to 4.9 have no running engine to go to.\n\n## Collection variables\n\n| Variable | Default | Description |\n|---|---|---|\n| `baseUrl` | `http://localhost:3000` | Where the engine runs, without a slash at the end. Change it to the address of a deployment to call that one. |\n| `jwt` | *(empty)* | The JWT of a sign-in, without the word `Bearer`. It is good for 24 hours. See \"Getting a JWT\" below. |\n| `authCode` | *(empty)* | The `code` that Microsoft sends back after a sign-in in a browser. For the requests of \"4.1 OAuth callback\". |\n| `oauthState` | *(empty)* | The `state` of the same sign-in attempt. For the requests of \"4.1 OAuth callback\". |\n| `folderId` | `replace-with-a-folder-id` | The `id` of a folder, from the answer of \"4.7 Folder list\". |\n| `messageId` | `replace-with-a-message-id` | The `id` of a message, from the answer of \"4.2 Message list\". |\n| `nextCursor` | `replace-with-a-next-cursor` | The `meta.nextCursor` of a page of messages, for the request that reads the next page. |\n| `recipientAddress` | `replace-with-an-address-you-control` | The recipient of the requests of \"4.3 Message send\". They send real mail, so use an address of your own. |\n| `cronSecret` | *(empty)* | The engine's `CRON_SECRET`, for the requests of \"4.9 The cron endpoint\". |\n\nThese are variables of the collection. If an environment is selected that has a variable of the same name, Postman takes the value of the environment instead. So select no environment, or one that has none of these names.\n\n`jwt`, `authCode` and `cronSecret` are secrets. The file holds no value for them: keep it that way in any copy of the collection that you share or export. An answer that is saved as an example becomes part of the collection as well, so save none that holds a token or mail.\n\nAn id or a code that holds `/`, `?`, `#`, `&` or `+` has to be percent-encoded before it goes into a variable, because each of these has a meaning of its own in an address (for ids: CONTRACT.md 3.1). Whether Postman encodes any of them by itself has not been tried.\n\n## Getting a JWT\n\n1. Open a browser tab, and in it the developer tools (Network tab, with the log preserved). Do this first: the tools record only while they are open.\n2. In that tab, open `{{baseUrl}}/api/v1/auth/microsoft/login` with the value of `baseUrl` written out, at the host of the engine's `MICROSOFT_REDIRECT_URI`. For a local engine that is `localhost`, and not the address of its tunnel: the browser sends the cookie of the sign-in back to the host that set it, and to no other.\n3. Sign in with the Microsoft account. The engine then sends the browser to the address of the UI, with the JWT after `#token=`.\n4. Copy the JWT into the `jwt` variable. The developer tools show it in the `Location` header of the callback's answer. The address bar may show it too, but a UI that runs removes it from there at once.\n\nThe first sign-in of an account creates its subscription, and Microsoft calls the webhook of the engine while it does. An engine that runs locally therefore needs its public tunnel (CONTRACT.md 8.2), or the sign-in ends with `#error=SYNC_SETUP_FAILED`.\n\nOn an endpoint that takes a JWT, the engine checks the token before it looks at the query or the body. Without a valid `jwt`, every request of the folders 4.7, 4.2, 4.6, 4.4 and 4.3 is answered `401 UNAUTHENTICATED`, whatever its name says. Every answer of these folders carries `Cache-Control: no-store`, so no cache keeps the mail in it.\n\n## The names of the requests\n\n- **Happy path — …** is a request that succeeds.\n- **CODE — …** is a request for one typed error, named after the code of its answer.\n\nA description that starts with **Server-side condition** belongs to a request that cannot cause its error alone: the cause lies at Microsoft or inside the engine. Such a request is a happy path of its folder under another name, and its description says when the engine answers it with the error.\n\nEvery description gives the expected response. An error is shown as the engine sends it today. A client switches on `error.code`; `error.message` is for people and may change.\n\nSend the requests one at a time. The collection is not made for a run of all of it: some requests need a step by hand first, and a request marked **Server-side condition** succeeds where its name says an error. Once `jwt`, `messageId` and `recipientAddress` are set, such a run also sends real mail and changes the read state of a message, with every request of \"4.3 Message send\" and \"4.4 Mark as read\" that reaches Microsoft. With `cronSecret` set, it does the daily run twice as well.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000",
+      "type": "string",
+      "description": "Where the engine runs, without a slash at the end. Change it to the address of a deployment to call that one."
+    },
+    {
+      "key": "jwt",
+      "value": "",
+      "type": "string",
+      "description": "The JWT of a sign-in, without the word Bearer. It is good for 24 hours. The description of the collection says how to get one."
+    },
+    {
+      "key": "authCode",
+      "value": "",
+      "type": "string",
+      "description": "The code that Microsoft sends back after a sign-in in a browser, as the address of the callback has it. For the requests of 4.1 OAuth callback."
+    },
+    {
+      "key": "oauthState",
+      "value": "",
+      "type": "string",
+      "description": "The state of the same sign-in attempt, from the Location header of the request that starts a sign-in. For the requests of 4.1 OAuth callback."
+    },
+    {
+      "key": "folderId",
+      "value": "replace-with-a-folder-id",
+      "type": "string",
+      "description": "The id of a folder, from the answer of 4.7 Folder list."
+    },
+    {
+      "key": "messageId",
+      "value": "replace-with-a-message-id",
+      "type": "string",
+      "description": "The id of a message, from the answer of 4.2 Message list."
+    },
+    {
+      "key": "nextCursor",
+      "value": "replace-with-a-next-cursor",
+      "type": "string",
+      "description": "The meta.nextCursor of a page of messages, for the request that reads the next page."
+    },
+    {
+      "key": "recipientAddress",
+      "value": "replace-with-an-address-you-control",
+      "type": "string",
+      "description": "The recipient of the requests of 4.3 Message send. They send real mail, so use an address of your own."
+    },
+    {
+      "key": "cronSecret",
+      "value": "",
+      "type": "string",
+      "description": "The CRON_SECRET of the engine, for the requests of 4.9 The cron endpoint."
+    }
+  ],
+  "item": [
+    {
+      "name": "4.5 Start sign-in",
+      "description": "GET /api/v1/auth/microsoft/login\n\nStarts a sign-in with Microsoft. The engine answers with a redirect to Microsoft's sign-in page, and sets the cookie `vm_oauth`, which holds the sign-in attempt for 10 minutes. The UI sends the browser here as a page load; its code does not call this endpoint.\n\nPublic: a user who signs in has no JWT yet, so no request of this folder has an `Authorization` header.\n\nThe requests do not follow the redirect, so that the answer of the engine itself is shown.",
+      "item": [
+        {
+          "name": "Happy path — redirect to Microsoft",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "login"
+              ]
+            },
+            "description": "Starts a sign-in attempt. The request has no parameters and no body.\n\nExpected response: **302 Found** — `Location` is Microsoft's sign-in page (`https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?…`), `Cache-Control` is `no-store`, and `Set-Cookie` sets `vm_oauth`.\n\nPostman keeps the cookie and sends it with the requests of \"4.1 OAuth callback\". The `state` parameter of `Location` is the value for the `oauthState` variable.\n\nA browser that opens the address of `Location` does not hold that cookie, so the browser alone cannot finish this sign-in. Go on with \"Before a request of this folder\" in \"4.1 OAuth callback\", from step 2. For a JWT alone, see \"Getting a JWT\" in the description of the collection."
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — a variable of the engine is missing or malformed",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "login"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when anything goes wrong, for example when one of its environment variables is missing or malformed (CONTRACT.md 8.1). This answer is no redirect.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.1 OAuth callback",
+      "description": "GET /api/v1/auth/microsoft/callback\n\nFinishes a sign-in. Microsoft sends the user's browser here with `code` and `state`; the UI's own code never calls this endpoint. The engine checks `state` against the cookie `vm_oauth`, redeems the code and stores the account. For an account whose mailbox is not set up yet, it then loads the folders, makes sure that the account has a live subscription, and syncs the Inbox. For any other account it only makes sure of the subscription. Then it sends the browser on to the UI.\n\nNo request of this folder has an `Authorization` header: a callback is authenticated by `state` and by the cookie.\n\nEvery answer is a **302 Found** with `Cache-Control: no-store`, and it clears the cookie. `Location` is the address of the UI (`FRONTEND_URL`), with `#token=<jwt>` after a sign-in and `#error=<CODE>` after a failure. The one exception is `500 INTERNAL_ERROR`, which comes in the JSON envelope. The requests do not follow the redirect, so that `Location` can be read.\n\n## Before a request of this folder\n\nA callback needs three things that belong to the same sign-in attempt: the cookie, the `state`, and a `code` from Microsoft.\n\n1. Send \"Happy path — redirect to Microsoft\" in \"4.5 Start sign-in\". Postman keeps the cookie, which lasts 10 minutes: the steps that follow have to fit into them.\n2. Copy the `state` parameter of its `Location` header into the `oauthState` variable.\n3. Open a browser tab, and in it the developer tools (Network tab, with the log preserved). Do this first: the tools record only while they are open. Then open the whole address of `Location` in that tab and sign in.\n4. Microsoft sends the browser to the callback. The browser does not hold Postman's cookie, so the engine answers it with `#error=OAUTH_STATE_INVALID`, and the browser ends at the UI with that error. This is expected. The engine refuses the call before it redeems the code, so the code is still good.\n5. The Network tab lists that call to the callback. Copy its `code` parameter into the `authCode` variable, as the address of the call has it, percent-encoding included, and not as the tools show it decoded.\n6. Send the request soon: a code is short-lived (about a minute, says CONTRACT.md 4.1), and Microsoft redeems it once.\n\nEvery redirect of the callback clears the cookie, so start again at step 1 before each request.\n\nThe requests for `OAUTH_ACCESS_DENIED`, `OAUTH_PROVIDER_ERROR` and `OAUTH_CODE_EXCHANGE_FAILED` need steps 1 and 2 only. The request for `OAUTH_STATE_INVALID` needs none.\n\nFor a JWT alone there is a shorter way: see \"Getting a JWT\" in the description of the collection.",
+      "item": [
+        {
+          "name": "Happy path — the code and the state of a browser sign-in",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "Finishes the sign-in attempt that Postman started: the callback with the `code` and the `state` that Microsoft sent back, and with the cookie of the attempt. Follow the steps in the description of this folder first.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#token=<jwt>`.\n\nCopy the token into the `jwt` variable. At the first sign-in of an account the engine has by then loaded the folders, created the subscription and synced the Inbox. It syncs the other folders after the answer, and \"4.7 Folder list\" shows which ones are still loading."
+          }
+        },
+        {
+          "name": "OAUTH_STATE_INVALID — a state that no sign-in attempt has",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code=made-up-code&state=made-up-state",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "made-up-code",
+                  "description": "Made up: no code that Microsoft issued."
+                },
+                {
+                  "key": "state",
+                  "value": "made-up-state",
+                  "description": "Made up: the state of no sign-in attempt."
+                }
+              ]
+            },
+            "description": "Calls the callback with a `code` and a `state` that are made up. No sign-in attempt has this `state`, so the engine stops at its first step and asks nothing of Microsoft. The request can be sent as it is, without any preparation.\n\nThe answer is the same when `state` is missing, and when the cookie `vm_oauth` is missing, older than 10 minutes or changed.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=OAUTH_STATE_INVALID`."
+          }
+        },
+        {
+          "name": "OAUTH_ACCESS_DENIED — the user declined",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?error=access_denied&error_description=The+user+declined+the+request&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "error",
+                  "value": "access_denied",
+                  "description": "What Microsoft sends in place of a code when the sign-in failed."
+                },
+                {
+                  "key": "error_description",
+                  "value": "The+user+declined+the+request",
+                  "description": "Optional. The engine logs it and never passes it on."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "Calls the callback as Microsoft does when the user declines on its page: with `error=access_denied` in place of a `code`. Do steps 1 and 2 in the description of this folder first. No browser is needed.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=OAUTH_ACCESS_DENIED`."
+          }
+        },
+        {
+          "name": "OAUTH_PROVIDER_ERROR — another error from Microsoft",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?error=server_error&error_description=The+sign-in+failed+at+Microsoft&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "error",
+                  "value": "server_error",
+                  "description": "What Microsoft sends in place of a code when the sign-in failed."
+                },
+                {
+                  "key": "error_description",
+                  "value": "The+sign-in+failed+at+Microsoft",
+                  "description": "Optional. The engine logs it and never passes it on."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "Calls the callback with an `error` other than `access_denied`. A call with neither `code` nor `error` gets the same answer. Do steps 1 and 2 in the description of this folder first. No browser is needed.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=OAUTH_PROVIDER_ERROR`."
+          }
+        },
+        {
+          "name": "OAUTH_CODE_EXCHANGE_FAILED — a code that Microsoft did not issue",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code=a-code-that-microsoft-did-not-issue&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "a-code-that-microsoft-did-not-issue",
+                  "description": "Made up: no code that Microsoft issued."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "Calls the callback with the `state` of the attempt and a `code` that is made up. The engine sends the code to Microsoft's token endpoint, which refuses it. Do steps 1 and 2 in the description of this folder first. No browser is needed.\n\nThe answer is the same for a code that has expired or was redeemed before, when the token endpoint cannot be reached, and when its answer or the ID token fails the engine's checks.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=OAUTH_CODE_EXCHANGE_FAILED`."
+          }
+        },
+        {
+          "name": "OAUTH_INSUFFICIENT_SCOPE — Mail.ReadWrite or Mail.Send was not granted",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft's answer to the code does not grant `Mail.ReadWrite` or `Mail.Send`.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=OAUTH_INSUFFICIENT_SCOPE`."
+          }
+        },
+        {
+          "name": "ACCOUNT_NOT_ALLOWED — the account is not on the allowlist",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when its variable `ALLOWED_EMAILS` is set and does not hold the address of the account that signed in. To see it, sign in with an account that is not on the list. The engine stores nothing for such an account.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=ACCOUNT_NOT_ALLOWED`."
+          }
+        },
+        {
+          "name": "MAILBOX_NOT_AVAILABLE — the account has no mailbox that Graph can use",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph reports that the account's mailbox cannot be used through it (`MailboxNotEnabledForRESTAPI` or `MailboxNotSupportedForRESTAPI`). There is nothing to retry: that account has no mailbox that Graph can use.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=MAILBOX_NOT_AVAILABLE`."
+          }
+        },
+        {
+          "name": "SYNC_SETUP_FAILED — the mailbox could not be prepared",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when anything else fails while it stores the account and prepares the mailbox: Graph is unavailable or throttling, Microsoft cannot reach the webhook address, or the store fails. Microsoft calls the webhook address while the subscription is created, so the first sign-in of an account at a local engine needs the public tunnel of CONTRACT.md 8.2. A later one needs it only when the account has no live subscription.\n\nA new sign-in starts the work again, and the tokens that were stored are kept.\n\nExpected response: **302 Found** — `Location` is the address of the UI with `#error=SYNC_SETUP_FAILED`."
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — a variable of the engine is missing or malformed",
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/microsoft/callback?code={{authCode}}&state={{oauthState}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "microsoft",
+                "callback"
+              ],
+              "query": [
+                {
+                  "key": "code",
+                  "value": "{{authCode}}",
+                  "description": "The authorization code that Microsoft sent back after the sign-in."
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "The state of the sign-in attempt, as the login route sent it to Microsoft."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when one of its environment variables is missing or malformed (CONTRACT.md 8.1): it may then not know where to send the browser. This is the one answer of the callback that is no redirect.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.7 Folder list",
+      "description": "GET /api/v1/folders\n\nReturns the folders that the engine keeps in sync, as a flat list ordered by `id`: the Inbox, Archive, and the folders that the user created. It reads the engine's store and never calls Microsoft Graph.\n\nRequires `Authorization: Bearer {{jwt}}`.\n\n| Query | Default | Rule |\n|---|---|---|\n| `pageSize` | `100` | 1 to 100 |\n| `cursor` | none | The `meta.nextCursor` of the page before. Left out for the first page. |",
+      "item": [
+        {
+          "name": "Happy path — every synced folder",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/folders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "folders"
+              ]
+            },
+            "description": "Reads the first page of the folder list, with the default page size. A mailbox with up to 100 synced folders fits on it.\n\nExpected response: **200 OK** — `data` is a list of folders, each with `id`, `parentFolderId`, `displayName`, `wellKnownName` and `syncedAt`. `meta` is `{ \"pageSize\": 100, \"nextCursor\": null }` when no page follows.\n\n`syncedAt` is `null` while the first messages of a folder are still loading. Copy the `id` of a folder into the `folderId` variable."
+          }
+        },
+        {
+          "name": "VALIDATION_ERROR — a pageSize out of range and a cursor that cannot be read",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/folders?pageSize=0&cursor=not-a-cursor",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "folders"
+              ],
+              "query": [
+                {
+                  "key": "pageSize",
+                  "value": "0",
+                  "description": "Out of range: a page holds 1 to 100 folders."
+                },
+                {
+                  "key": "cursor",
+                  "value": "not-a-cursor",
+                  "description": "No cursor that the engine issued."
+                }
+              ]
+            },
+            "description": "Asks for a page of 0 folders, after a cursor that the engine cannot read. The answer names both problems. A `pageSize` over 100, and one that is no whole number, is refused in the same way.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"The request is not valid.\",\n    \"details\": [\n      { \"path\": \"pageSize\", \"message\": \"must be an integer from 1 to 100\" },\n      { \"path\": \"cursor\", \"message\": \"cannot be read\" }\n    ]\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/folders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "folders"
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a token that is malformed, expired or signed with another key, and for the token of an account that the engine does not hold.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request carries no valid token. Sign in to get one.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "REAUTH_REQUIRED — the account needs a new sign-in",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/folders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "folders"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when the account is marked `reauth_required`: Microsoft no longer honours its sign-in, for example because the user removed the app's access. The engine sets the mark when one of its calls to Microsoft finds this out. From then on every endpoint that takes a JWT answers this way, also the ones that only read the store, until the user signs in again.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"REAUTH_REQUIRED\",\n    \"message\": \"The mail provider no longer honours the sign-in of this account. Sign in again.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/folders",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "folders"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when something fails that no other code covers, for example when its store cannot be reached.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.2 Message list",
+      "description": "GET /api/v1/messages\n\nReturns messages from the account's mirror without their bodies, newest first. It reads the engine's store and never calls Microsoft Graph.\n\nRequires `Authorization: Bearer {{jwt}}`.\n\n| Query | Default | Rule |\n|---|---|---|\n| `folderId` | none | The id of a synced folder, as the folder list returns it. Left out, the messages of every synced folder are returned. |\n| `pageSize` | `20` | 1 to 50 |\n| `cursor` | none | The `meta.nextCursor` of the page before. Left out for the first page. |",
+      "item": [
+        {
+          "name": "Happy path — the newest messages of every synced folder",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Reads the first page of the list: no folder, the default page size, no cursor.\n\nExpected response: **200 OK** — `data` is a list of up to 20 messages without their bodies (`MessageSummary`), ordered by `receivedDateTime` and then by `id`, both descending. `meta` is `{ \"pageSize\": 20, \"nextCursor\": … }`, and `nextCursor` is `null` when no page follows.\n\nCopy the `id` of a message into the `messageId` variable, and `meta.nextCursor` into `nextCursor`."
+          }
+        },
+        {
+          "name": "Happy path — the next page (cursor)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages?cursor={{nextCursor}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ],
+              "query": [
+                {
+                  "key": "cursor",
+                  "value": "{{nextCursor}}",
+                  "description": "The meta.nextCursor of the page before this one."
+                }
+              ]
+            },
+            "description": "Reads the page after the one that gave the cursor: the same request, with `cursor` set to the `meta.nextCursor` of that page. Send \"Happy path — the newest messages of every synced folder\" first and copy its `meta.nextCursor` into the `nextCursor` variable. A mirror with 20 messages or fewer has no second page: its `nextCursor` is `null`.\n\nExpected response: **200 OK** — the messages that follow, in the same form."
+          }
+        },
+        {
+          "name": "Happy path — one folder (folderId, pageSize)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages?folderId={{folderId}}&pageSize=50",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ],
+              "query": [
+                {
+                  "key": "folderId",
+                  "value": "{{folderId}}",
+                  "description": "The id of a synced folder, as the folder list returns it."
+                },
+                {
+                  "key": "pageSize",
+                  "value": "50",
+                  "description": "The largest page."
+                }
+              ]
+            },
+            "description": "Reads the newest 50 messages of one folder. 50 is the largest page. Set the `folderId` variable to the `id` of a folder from \"4.7 Folder list\" first.\n\nExpected response: **200 OK** — `data` holds messages of that folder only, and `meta.pageSize` is 50. A folder that is still loading returns what the mirror holds so far, which may be nothing."
+          }
+        },
+        {
+          "name": "VALIDATION_ERROR — an empty folderId, a pageSize out of range and a cursor that cannot be read",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages?folderId=&pageSize=51&cursor=not-a-cursor",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ],
+              "query": [
+                {
+                  "key": "folderId",
+                  "value": "",
+                  "description": "Empty."
+                },
+                {
+                  "key": "pageSize",
+                  "value": "51",
+                  "description": "Out of range: a page holds 1 to 50 messages."
+                },
+                {
+                  "key": "cursor",
+                  "value": "not-a-cursor",
+                  "description": "No cursor that the engine issued."
+                }
+              ]
+            },
+            "description": "Breaks every rule of the query at once: `folderId` is empty, `pageSize` is over 50, and `cursor` is none that the engine issued. The answer names the three problems. A `pageSize` that is no whole number is refused in the same way.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"The request is not valid.\",\n    \"details\": [\n      { \"path\": \"folderId\", \"message\": \"must not be empty\" },\n      { \"path\": \"pageSize\", \"message\": \"must be an integer from 1 to 50\" },\n      { \"path\": \"cursor\", \"message\": \"cannot be read\" }\n    ]\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a token that is malformed, expired or signed with another key, and for the token of an account that the engine does not hold.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request carries no valid token. Sign in to get one.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "REAUTH_REQUIRED — the account needs a new sign-in",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — the newest messages of every synced folder\". The engine answers it this way when the account is marked `reauth_required`: Microsoft no longer honours its sign-in, for example because the user removed the app's access. The engine sets the mark when one of its calls to Microsoft finds this out. From then on every endpoint that takes a JWT answers this way, also the ones that only read the store, until the user signs in again.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"REAUTH_REQUIRED\",\n    \"message\": \"The mail provider no longer honours the sign-in of this account. Sign in again.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "FOLDER_NOT_FOUND — an id that is no synced folder of the account",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages?folderId=no-such-folder",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ],
+              "query": [
+                {
+                  "key": "folderId",
+                  "value": "no-such-folder",
+                  "description": "An id that no folder has."
+                }
+              ]
+            },
+            "description": "Asks for the messages of a folder that the account's mirror does not hold. The answer is the same for a folder of the mailbox that is not synced, such as Sent Items, and for the id of another account's folder.\n\nExpected response: **404 Not Found**\n```json\n{\n  \"error\": {\n    \"code\": \"FOLDER_NOT_FOUND\",\n    \"message\": \"The account has no synced folder with this id.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — the newest messages of every synced folder\". The engine answers it this way when something fails that no other code covers, for example when its store cannot be reached.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.6 Get one message",
+      "description": "GET /api/v1/messages/{id}\n\nReturns one message from the account's mirror with its body. It reads the engine's store and never calls Microsoft Graph.\n\nRequires `Authorization: Bearer {{jwt}}`.\n\n`{id}` is the id of a message, as the message list returns it. The requests write it as the path variable `:id`, which takes its value from the `messageId` variable. The request for `MESSAGE_NOT_FOUND` writes an id out instead.",
+      "item": [
+        {
+          "name": "Happy path — one message with its body",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Reads the message whose id is in the `messageId` variable. Copy the `id` of a message from \"4.2 Message list\" into it first.\n\nExpected response: **200 OK** — `data` is the whole message (`Message`), with its `body` as `{ \"contentType\": …, \"content\": … }`. `meta` is `{}`.\n\n`body.content` is HTML that the sender wrote. A client has to treat it as untrusted: it renders the HTML in a sandboxed frame and never inserts it into its own document (CONTRACT.md 4.6)."
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a token that is malformed, expired or signed with another key, and for the token of an account that the engine does not hold.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request carries no valid token. Sign in to get one.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "REAUTH_REQUIRED — the account needs a new sign-in",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when the account is marked `reauth_required`: Microsoft no longer honours its sign-in, for example because the user removed the app's access. The engine sets the mark when one of its calls to Microsoft finds this out. From then on every endpoint that takes a JWT answers this way, also the ones that only read the store, until the user signs in again.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"REAUTH_REQUIRED\",\n    \"message\": \"The mail provider no longer honours the sign-in of this account. Sign in again.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "MESSAGE_NOT_FOUND — an id that the mirror does not hold",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/no-such-message",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                "no-such-message"
+              ]
+            },
+            "description": "Asks for a message with an id that the account's mirror does not hold. The answer is the same for a message of a folder that is not synced, and for the id of another account's message.\n\nExpected response: **404 Not Found**\n```json\n{\n  \"error\": {\n    \"code\": \"MESSAGE_NOT_FOUND\",\n    \"message\": \"The account has no message with this id.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when something fails that no other code covers, for example when its store cannot be reached.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.4 Mark as read",
+      "description": "PATCH /api/v1/messages/{id}\n\nSets the read state of one message: first in Outlook, through Microsoft Graph, and then in the engine's mirror. It works for a message in any synced folder.\n\nRequires `Authorization: Bearer {{jwt}}`, and a JSON body that is exactly `{ \"isRead\": boolean }`.\n\n`{id}` is the id of a message, as the message list returns it. The requests write it as the path variable `:id`, which takes its value from the `messageId` variable. The request for `MESSAGE_NOT_FOUND` writes an id out instead.\n\n**Requests of this folder change the mailbox.** With a JWT and the id of a message, the two happy paths set the read state of that message in Outlook. So does every request marked **Server-side condition**, which is the first happy path under another name.",
+      "item": [
+        {
+          "name": "Happy path — mark as read",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Marks the message whose id is in the `messageId` variable as read. The request can be repeated: marking a read message read again succeeds.\n\nExpected response: **200 OK** — `data` is the message without its body (`MessageSummary`), with `isRead` as `true`. `meta` is `{}`."
+          }
+        },
+        {
+          "name": "Happy path — mark as unread",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": false }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Marks the same message as unread, through the same path.\n\nExpected response: **200 OK** — `data` is the message without its body (`MessageSummary`), with `isRead` as `false`. `meta` is `{}`."
+          }
+        },
+        {
+          "name": "VALIDATION_ERROR — isRead is no boolean, and a property that the contract does not have",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": \"yes\", \"isStarred\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Sends a body that is not exactly `{ \"isRead\": boolean }`: `isRead` is a string, and `isStarred` is a property that the endpoint does not have. The answer names both problems. Nothing is changed: a request that fails this check does not reach Microsoft.\n\nA body that is no JSON, or that is not sent as `application/json`, is refused with the same code.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"The request is not valid.\",\n    \"details\": [\n      { \"path\": \"isRead\", \"message\": \"must be a boolean\" },\n      { \"path\": \"isStarred\", \"message\": \"is not a known property\" }\n    ]\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_REJECTED — Graph answered 400",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph answers the change with `400`. The mirror is not changed.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_REJECTED\",\n    \"message\": \"The mail provider did not accept the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a token that is malformed, expired or signed with another key, and for the token of an account that the engine does not hold. Nothing is changed.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request carries no valid token. Sign in to get one.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "REAUTH_REQUIRED — the account needs a new sign-in",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when the account is marked `reauth_required`, or becomes so during this request (CONTRACT.md 3.3). The mirror is not changed.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"REAUTH_REQUIRED\",\n    \"message\": \"The mail provider no longer honours the sign-in of this account. Sign in again.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_FORBIDDEN — Graph answered 403",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph answers the change with `403`. The mirror is not changed.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **403 Forbidden**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_FORBIDDEN\",\n    \"message\": \"The mail provider does not allow this operation for the account.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "MAILBOX_NOT_AVAILABLE — Graph reports the mailbox as unusable",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph reports that the mailbox cannot be used through it (CONTRACT.md 3.4). The mirror is not changed.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **403 Forbidden**\n```json\n{\n  \"error\": {\n    \"code\": \"MAILBOX_NOT_AVAILABLE\",\n    \"message\": \"The mailbox cannot be used through the mail provider.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "MESSAGE_NOT_FOUND — an id that the mirror does not hold",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/no-such-message",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                "no-such-message"
+              ]
+            },
+            "description": "Marks a message with an id that the account's mirror does not hold. The engine does not call Microsoft Graph for an id that it does not hold. The answer is the same for the id of another account's message.\n\nThe same code is answered when the mirror holds the message and Microsoft Graph answers `404`, because the message is gone from the mailbox. The engine then removes its own copy.\n\nExpected response: **404 Not Found**\n```json\n{\n  \"error\": {\n    \"code\": \"MESSAGE_NOT_FOUND\",\n    \"message\": \"The account has no message with this id.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "RATE_LIMITED — Graph answered 429",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph answers the change with `429`. The mirror is not changed. The answer carries the `Retry-After` header of Graph, when Graph sent one.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **429 Too Many Requests**\n```json\n{\n  \"error\": {\n    \"code\": \"RATE_LIMITED\",\n    \"message\": \"The mail provider is limiting the requests of this mailbox.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_UNAVAILABLE — Graph failed or could not be reached",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph fails or cannot be reached. The mirror is not changed.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **502 Bad Gateway**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_UNAVAILABLE\",\n    \"message\": \"The mail provider failed or could not be reached.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_TIMEOUT — Graph did not answer in 10 seconds",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when Microsoft Graph does not answer in 10 seconds. The mirror is not changed. Whether Outlook made the change is not known.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **504 Gateway Timeout**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_TIMEOUT\",\n    \"message\": \"The mail provider did not answer within 10 seconds.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"isRead\": true }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages/:id",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":id"
+              ],
+              "variable": [
+                {
+                  "key": "id",
+                  "value": "{{messageId}}",
+                  "description": "The id of a message, as the message list returns it."
+                }
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — mark as read\". The engine answers it this way when something fails that no other code covers, for example when its store cannot be reached.\n\nSent as it is, with the `messageId` variable set to the id of a message, the request marks the message read and is answered `200`.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.3 Message send",
+      "description": "POST /api/v1/messages\n\nSends a new message from the account, through Microsoft Graph. New messages only: no replies and no attachments. The engine stores nothing: Outlook keeps the sent message in Sent Items, which is not a synced folder.\n\nRequires `Authorization: Bearer {{jwt}}` and a JSON body.\n\n| Field | Required | Rule |\n|---|---|---|\n| `subject` | Yes | 0 to 255 characters |\n| `body.contentType` | Yes | `text` or `html` |\n| `body.content` | Yes | May be empty |\n| `toRecipients` | Yes | At least 1 item |\n| `ccRecipients`, `bccRecipients` | No | Default `[]` |\n| Recipient `address` | Yes | An email address, at most 320 characters |\n| Recipient `name` | No | At most 256 characters |\n\nA message has at most 500 recipients in all, and the whole body of the request is at most 1 MB.\n\n**Requests of this folder send real mail.** The recipient is the `recipientAddress` variable. As the file has it, the variable holds no email address, so nothing is sent: a request that would send mail is answered `400 VALIDATION_ERROR`. Set the variable to an address that you control. From then on the happy path, and every request marked **Server-side condition**, sends one message each time it is sent.",
+      "item": [
+        {
+          "name": "Happy path — send a new message",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Sends a message to the address in the `recipientAddress` variable.\n\nExpected response: **202 Accepted**\n```json\n{\n  \"data\": { \"status\": \"accepted\" },\n  \"meta\": {}\n}\n```\n\nAccepted means that Microsoft took the message for delivery. It does not mean that the message was delivered. The answer carries no id, because Graph gives none."
+          }
+        },
+        {
+          "name": "VALIDATION_ERROR — a body that breaks the rules of the request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"markdown\" },\n  \"toRecipients\": [{ \"address\": \"not-an-address\" }]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Sends a body that breaks three rules: `body.contentType` is neither `text` nor `html`, `body.content` is missing, and the recipient's `address` is no email address. The answer names each problem. Nothing is sent: a request that fails this check does not reach Microsoft.\n\nA property that the endpoint does not have is refused with the same code, and so is a body that is no JSON or is not sent as `application/json`.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"The request is not valid.\",\n    \"details\": [\n      { \"path\": \"body.contentType\", \"message\": \"must be \\\"text\\\" or \\\"html\\\"\" },\n      { \"path\": \"body.content\", \"message\": \"is required\" },\n      { \"path\": \"toRecipients[0].address\", \"message\": \"must be an email address\" }\n    ]\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_REJECTED — Graph answered 400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph refuses the message with `400`.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_REJECTED\",\n    \"message\": \"The mail provider did not accept the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a token that is malformed, expired or signed with another key, and for the token of an account that the engine does not hold. Nothing is sent.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request carries no valid token. Sign in to get one.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "REAUTH_REQUIRED — the account needs a new sign-in",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when the account is marked `reauth_required`, or becomes so during this request (CONTRACT.md 3.3). Nothing is sent then.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"REAUTH_REQUIRED\",\n    \"message\": \"The mail provider no longer honours the sign-in of this account. Sign in again.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_FORBIDDEN — Graph answered 403",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph refuses the message with `403`.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **403 Forbidden**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_FORBIDDEN\",\n    \"message\": \"The mail provider does not allow this operation for the account.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "MAILBOX_NOT_AVAILABLE — Graph reports the mailbox as unusable",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph reports that the mailbox cannot be used through it (CONTRACT.md 3.4).\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **403 Forbidden**\n```json\n{\n  \"error\": {\n    \"code\": \"MAILBOX_NOT_AVAILABLE\",\n    \"message\": \"The mailbox cannot be used through the mail provider.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PAYLOAD_TOO_LARGE — a body over 1 MB",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The content of the message: 1,048,576 characters, which is the limit for the whole body.",
+                  "pm.variables.set('oversizedContent', 'x'.repeat(1048576));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"A body over 1 MB\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"{{oversizedContent}}\" },\n  \"toRecipients\": [{ \"address\": \"not-an-address\" }]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Sends a body of more than 1 MB, which the engine counts as 1,048,576 bytes. A script that runs before the request puts that many characters into the `content` of the message, so the body as a whole is over the limit. The engine refuses the body for its size and checks nothing else of it, so nothing is sent.\n\nThe recipient of this request is no email address, on purpose. A client that does not run the script sends a small body, and the engine then answers `400 VALIDATION_ERROR`: nothing is sent that way either.\n\nThe JWT is checked first: without a valid `jwt` the answer is `401 UNAUTHENTICATED`. The same code as here is answered when Microsoft Graph answers `413`.\n\nExpected response: **413 Payload Too Large**\n```json\n{\n  \"error\": {\n    \"code\": \"PAYLOAD_TOO_LARGE\",\n    \"message\": \"The request body is over 1 MB.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "RATE_LIMITED — Graph answered 429",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph answers with `429`. The answer carries the `Retry-After` header of Graph, when Graph sent one.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **429 Too Many Requests**\n```json\n{\n  \"error\": {\n    \"code\": \"RATE_LIMITED\",\n    \"message\": \"The mail provider is limiting the requests of this mailbox.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_UNAVAILABLE — Graph failed or could not be reached",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph fails or cannot be reached.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **502 Bad Gateway**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_UNAVAILABLE\",\n    \"message\": \"The mail provider failed or could not be reached.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "PROVIDER_TIMEOUT — Graph did not answer in 10 seconds",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when Microsoft Graph does not answer in 10 seconds. The message may or may not have been sent, so a second try may send it twice.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **504 Gateway Timeout**\n```json\n{\n  \"error\": {\n    \"code\": \"PROVIDER_TIMEOUT\",\n    \"message\": \"The mail provider did not answer within 10 seconds.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject\": \"Lunch on Friday?\",\n  \"body\": { \"contentType\": \"text\", \"content\": \"Are you free at 12:30?\" },\n  \"toRecipients\": [{ \"address\": \"{{recipientAddress}}\", \"name\": \"Sam Rivera\" }],\n  \"ccRecipients\": [],\n  \"bccRecipients\": []\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when something fails that no other code covers, for example when its store cannot be reached.\n\nSent as it is, with the `recipientAddress` variable set to an address, the request sends the message and is answered `202`.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.8 Microsoft's notifications",
+      "description": "POST /webhook/graph\n\nThe address that Microsoft Graph calls. Three forms of request arrive here: the validation handshake while a subscription is created, change notifications for a mailbox, and lifecycle events, which warn that a subscription needs attention. The address is not under `/api/v1`, because Microsoft calls it and no client does.\n\nNo request of this folder has an `Authorization` header: Microsoft sends no credentials. Each item of a delivery is authenticated by the `clientState` of its subscription.\n\n**As the file has them, the engine works on neither delivery of this folder.** The engine makes up a subscription's `clientState` at random, hands it to Microsoft, and keeps a hash of it and not the value. The two deliveries of this folder carry values that are made up. The engine drops their item and answers `202` all the same, so that a forged request learns nothing from the answer. It works on a delivery only when the item carries the `subscriptionId` and the `clientState` of one of its subscriptions.",
+      "item": [
+        {
+          "name": "Happy path — validation handshake",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/webhook/graph?validationToken=Validation%3A+Testing+client+application+reachability+for+subscription+Request-Id%3A+00000000-0000-0000-0000-000000000000",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhook",
+                "graph"
+              ],
+              "query": [
+                {
+                  "key": "validationToken",
+                  "value": "Validation%3A+Testing+client+application+reachability+for+subscription+Request-Id%3A+00000000-0000-0000-0000-000000000000",
+                  "description": "The token that Microsoft makes up while a subscription is created."
+                }
+              ]
+            },
+            "description": "Calls the webhook as Microsoft does while a subscription is created: with a `validationToken` in the query, and without a body.\n\nExpected response: **200 OK** — `Content-Type` is `text/plain; charset=utf-8`, and the body is the token, URL-decoded, and nothing else. For this request the body is `Validation: Testing client application reachability for subscription Request-Id: 00000000-0000-0000-0000-000000000000`.\n\nThe engine touches neither its store nor Graph for a handshake, because Microsoft wants the answer within 10 seconds."
+          }
+        },
+        {
+          "name": "Happy path — change notification",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"value\": [\n    {\n      \"subscriptionId\": \"7f105c7d-2dc5-4530-97cd-4e7ae6534c07\",\n      \"clientState\": \"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00\",\n      \"changeType\": \"created\",\n      \"resource\": \"Users/00000000-0000-0000-0000-000000000000/Messages/AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\",\n      \"resourceData\": {\n        \"@odata.type\": \"#Microsoft.Graph.Message\",\n        \"@odata.id\": \"Users/00000000-0000-0000-0000-000000000000/Messages/AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\",\n        \"@odata.etag\": \"W/\\\"CQAAABYAAADkrWGo7bouTKlsgTZMr9KwAAAUWRHf\\\"\",\n        \"id\": \"AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\"\n      },\n      \"subscriptionExpirationDateTime\": \"2026-12-20T09:00:00Z\",\n      \"tenantId\": \"9188040d-6c67-4c5b-b112-36a304b66dad\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/webhook/graph",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhook",
+                "graph"
+              ]
+            },
+            "description": "Sends a change notification in the form in which Microsoft sends one: the example of CONTRACT.md 4.8. Of an item the engine uses `subscriptionId`, `clientState` and `resourceData.id`. It ignores every other property, `changeType` included.\n\nExpected response: **202 Accepted**, with an empty body.\n\nThe subscription and the `clientState` of the example are made up, so the engine drops the item, logs that it dropped one, and does nothing more. After a real notification the engine fetches the message by its id, once it has answered, and stores it or removes its row."
+          }
+        },
+        {
+          "name": "Happy path — lifecycle event",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"value\": [\n    {\n      \"subscriptionId\": \"7f105c7d-2dc5-4530-97cd-4e7ae6534c07\",\n      \"clientState\": \"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00\",\n      \"lifecycleEvent\": \"reauthorizationRequired\",\n      \"subscriptionExpirationDateTime\": \"2026-12-20T09:00:00Z\",\n      \"tenantId\": \"9188040d-6c67-4c5b-b112-36a304b66dad\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/webhook/graph",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhook",
+                "graph"
+              ]
+            },
+            "description": "Sends a lifecycle event in the form in which Microsoft sends one: the example of CONTRACT.md 4.8. An item is a lifecycle event when it has the property `lifecycleEvent`, which is `reauthorizationRequired`, `subscriptionRemoved` or `missed`.\n\nExpected response: **202 Accepted**, with an empty body.\n\nThe subscription and the `clientState` of the example are made up, so the engine drops the item, logs that it dropped one, and does nothing more."
+          }
+        },
+        {
+          "name": "VALIDATION_ERROR — a body without a value array",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{ \"notifications\": [] }",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/webhook/graph",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhook",
+                "graph"
+              ]
+            },
+            "description": "Sends a JSON body that has no `value` array. A body that is no JSON is refused with the same code.\n\nExpected response: **400 Bad Request**\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"The request body must hold a list of notifications.\",\n    \"details\": [\n      { \"path\": \"value\", \"message\": \"must be an array\" }\n    ]\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"value\": [\n    {\n      \"subscriptionId\": \"7f105c7d-2dc5-4530-97cd-4e7ae6534c07\",\n      \"clientState\": \"c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00\",\n      \"changeType\": \"created\",\n      \"resource\": \"Users/00000000-0000-0000-0000-000000000000/Messages/AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\",\n      \"resourceData\": {\n        \"@odata.type\": \"#Microsoft.Graph.Message\",\n        \"@odata.id\": \"Users/00000000-0000-0000-0000-000000000000/Messages/AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\",\n        \"@odata.etag\": \"W/\\\"CQAAABYAAADkrWGo7bouTKlsgTZMr9KwAAAUWRHf\\\"\",\n        \"id\": \"AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD\"\n      },\n      \"subscriptionExpirationDateTime\": \"2026-12-20T09:00:00Z\",\n      \"tenantId\": \"9188040d-6c67-4c5b-b112-36a304b66dad\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/webhook/graph",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhook",
+                "graph"
+              ]
+            },
+            "description": "**Server-side condition** — the request is \"Happy path — change notification\". The engine answers it this way when it cannot check `clientState` or note the delivery, for example when its store cannot be reached. Microsoft sends a delivery again for up to 4 hours when the answer is no `2xx`.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4.9 The cron endpoint",
+      "description": "POST /api/cron/maintenance\n\nThe daily run: it renews the subscriptions before they expire and refreshes the folder trees. Vercel calls it once a day, and it is not under `/api/v1`. A request is authenticated by the engine's `CRON_SECRET`, in the header `Authorization: Bearer {{cronSecret}}`. The engine ignores everything else in the request.",
+      "item": [
+        {
+          "name": "Happy path — the daily run",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cronSecret}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/cron/maintenance",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "cron",
+                "maintenance"
+              ]
+            },
+            "description": "Does the daily run. Set the `cronSecret` variable to the engine's `CRON_SECRET` first. The request does the run for real: for each account that is active and whose mailbox setup has completed, it renews the subscription at Microsoft, or creates one where none is live, and reads the folder tree again. It reads messages only for an account whose catch-up is requested. Every other account is counted as `skipped`, and nothing is sent for it. The engine answers when the run has finished.\n\nExpected response: **200 OK** — `data` holds four counts, for example `{ \"renewed\": 1, \"recreated\": 0, \"failed\": 0, \"skipped\": 0 }`, and `meta` is `{}`. CONTRACT.md 5.13 explains the four counts. A run in which an account failed still answers `200`, and `failed` says how many did."
+          }
+        },
+        {
+          "name": "UNAUTHENTICATED — no Authorization header",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/cron/maintenance",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "cron",
+                "maintenance"
+              ]
+            },
+            "description": "Sends no `Authorization` header. The answer is the same for a header that carries another secret. Nothing is read and nothing is changed.\n\nExpected response: **401 Unauthorized**\n```json\n{\n  \"error\": {\n    \"code\": \"UNAUTHENTICATED\",\n    \"message\": \"The request does not carry the right secret.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "INTERNAL_ERROR — the store cannot be reached",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{cronSecret}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/cron/maintenance",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "cron",
+                "maintenance"
+              ]
+            },
+            "description": "**Server-side condition** — the request is the happy path of this folder. The engine answers it this way when the run cannot go through the accounts, for example when its store cannot be reached.\n\nSent as it is, with the `cronSecret` variable set to the engine's `CRON_SECRET`, the request does the daily run.\n\nExpected response: **500 Internal Server Error**\n```json\n{\n  \"error\": {\n    \"code\": \"INTERNAL_ERROR\",\n    \"message\": \"The engine could not handle the request.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Any other path or method",
+      "description": "Any path or method that the contract does not define is answered `404 NOT_FOUND` in the error envelope (CONTRACT.md, section 4). The one exception is the `OPTIONS` preflight that a browser sends before it calls an endpoint that takes a JWT.\n\nThe code belongs to no endpoint, so its two requests have this folder.",
+      "item": [
+        {
+          "name": "NOT_FOUND — a path that the contract does not define",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/nothing",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "nothing"
+              ]
+            },
+            "description": "Calls a path that the engine does not have. Every such path gets this answer.\n\nExpected response: **404 Not Found**\n```json\n{\n  \"error\": {\n    \"code\": \"NOT_FOUND\",\n    \"message\": \"No such route.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        },
+        {
+          "name": "NOT_FOUND — a method that the contract does not define",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages"
+              ]
+            },
+            "description": "Calls the path of the message list with a method that it does not have. The engine looks at the method before the JWT, so the request needs no `Authorization` header: the answer is `404`, and never `401` or `405`.\n\nExpected response: **404 Not Found**\n```json\n{\n  \"error\": {\n    \"code\": \"NOT_FOUND\",\n    \"message\": \"No such route.\",\n    \"details\": []\n  }\n}\n```"
+          }
+        }
+      ]
+    }
+  ]
+}
