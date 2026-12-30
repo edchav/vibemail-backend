@@ -1,7 +1,8 @@
 /**
  * What every endpoint that takes a JWT shares (CONTRACT.md 3.2), around the logic of the
  * endpoint itself: the answer to a preflight, the answer to a method the endpoint does not
- * have, the JWT check, the headers for cross-origin calls, and the error envelope (3.1).
+ * have, the JWT check, the headers for cross-origin calls, the header that keeps every answer
+ * out of caches (D34), and the error envelope (3.1).
  *
  * The order is the contract's. A preflight is answered without a JWT and without the store
  * (A30). A method that the endpoint does not have is no route at all, so it is answered
@@ -62,5 +63,10 @@ export function jwtEndpoint(routes: Routes, options: JwtEndpointOptions): Handle
     return route(request, accountId);
   }, options.log);
 
-  return async (request) => withCors(await answer(request), options.origin);
+  return async (request) => {
+    const response = withCors(await answer(request), options.origin);
+    // What these endpoints answer is one user's mail: no cache keeps a copy (3.2, D34).
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  };
 }

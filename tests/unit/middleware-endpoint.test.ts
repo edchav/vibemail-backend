@@ -150,6 +150,23 @@ describe('jwtEndpoint (3.2)', () => {
     expect(answer.headers.get('content-type')).toBe('application/json; charset=utf-8');
   });
 
+  // What these endpoints answer is one user's mail, so no cache may keep it (3.2, D34).
+  test.each<[string, number, string, boolean, Partial<JwtEndpointOptions>]>([
+    ['an answer of the route', 200, 'GET', true, {}],
+    ['an answer when no origin can be allowed', 200, 'GET', true, { origin: null }],
+    ['a refusal without a JWT', 401, 'GET', false, {}],
+    ['a method that the endpoint does not have', 404, 'PATCH', true, {}],
+    ['a preflight', 204, 'OPTIONS', false, {}],
+  ])('%s may be kept by no cache', async (_what, status, method, withJwt, changes) => {
+    const world = await createWorld();
+    const endpoint = jwtEndpoint({ GET: world.route() }, world.options(changes));
+
+    const answer = await endpoint(call(method, withJwt ? world.jwt : null));
+
+    expect(answer.status).toBe(status);
+    expect(answer.headers.get('cache-control')).toBe('no-store');
+  });
+
   describe('a preflight (A30)', () => {
     test('is answered 204 with the headers, without a JWT', async () => {
       const world = await createWorld();
@@ -199,6 +216,31 @@ describe('jwtEndpoint (3.2)', () => {
       expect(answer.status).toBe(204);
       expect(corsOf(answer)).toEqual(CORS);
     });
+  });
+
+  // The first four begin or end like the origin of the UI, or differ from it in one part. A
+  // browser sends the last for a page with no origin to name, such as one in a sandboxed frame.
+  test.each([
+    'https://mail.example.com.attacker.example',
+    'https://mail.example.com:8443',
+    'http://mail.example.com',
+    'https://evil-mail.example.com',
+    'null',
+  ])('a call from %s is never allowed for its own origin (3.2)', async (from) => {
+    const world = await createWorld();
+    const endpoint = jwtEndpoint({ GET: world.route() }, world.options());
+
+    for (const method of ['OPTIONS', 'GET']) {
+      const answer = await endpoint(
+        new Request(URL_OF_THE_ENDPOINT, {
+          method,
+          headers: { Origin: from, Authorization: `Bearer ${world.jwt}` },
+        }),
+      );
+
+      // The one origin that may call, or none: a browser then refuses the page at `from`.
+      expect([ORIGIN, null]).toContain(answer.headers.get('access-control-allow-origin'));
+    }
   });
 
   describe('a method that the endpoint does not have', () => {

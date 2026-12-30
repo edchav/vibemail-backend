@@ -294,7 +294,8 @@ export function createGraphAuth(options: GraphAuthOptions): GraphAuth {
     /**
      * A failed refresh (3.3): the account needs a new sign-in. The row is changed only if
      * nobody has written it since this unit of work last did or last read it, so that a
-     * refusal which arrives late does not undo a newer sign-in.
+     * refusal which arrives late does not undo a newer sign-in. If the store fails here, its
+     * error goes to the caller, and the next call finds the grant ended again (D33).
      */
     const grantEnded = async (cause?: unknown): Promise<ProviderError> => {
       await options.tokenStore.markReauthRequired(accountId, seenUpdatedAt);
