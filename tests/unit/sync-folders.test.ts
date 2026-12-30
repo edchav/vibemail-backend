@@ -180,6 +180,28 @@ describe('the folder round (5.5)', () => {
       expect(folders.get('two')?.synced).toBe(false);
     });
 
+    it('does not sync the root when a listing names it', async () => {
+      const { graph } = world;
+      await round();
+      graph.answerNext(200, {
+        value: [
+          {
+            id: ROOT_FOLDER_ID,
+            displayName: 'Top of Information Store',
+            parentFolderId: 'above-the-root',
+            isHidden: false,
+          },
+        ],
+        '@odata.deltaLink': `${GRAPH_ORIGIN}/v1.0/me/mailFolders/delta?$deltatoken=of-a-test`,
+      });
+
+      await round();
+
+      const folders = await stored();
+      expect(folders.get(ROOT_FOLDER_ID)?.synced ?? false).toBe(false);
+      expect(folders.get('inbox-id')?.synced).toBe(true);
+    });
+
     it('does not sync a folder that Graph lists without a parent', async () => {
       const { graph } = world;
       graph.answerNext(200, {
@@ -319,6 +341,21 @@ describe('the folder round (5.5)', () => {
       });
     });
 
+    it('resolves the names when any folder of the listing is new, and not only the last one', async () => {
+      const { graph } = world;
+      await round();
+      // Outlook makes a folder of its own, and after that a known folder changes.
+      graph.addFolder({ id: 'scheduled-id', displayName: 'Scheduled', wellKnownName: 'scheduled' });
+      graph.changeFolder('archive-id', { displayName: 'Archiv' });
+
+      await round();
+
+      expect((await stored()).get('scheduled-id')).toMatchObject({
+        wellKnownName: 'scheduled',
+        synced: false,
+      });
+    });
+
     it('takes the id of the root from the new answers as well', async () => {
       const { graph } = world;
       await round();
@@ -405,6 +442,18 @@ describe('the folder round (5.5)', () => {
       expect(folders.get('receipts')).toMatchObject({ isHidden: true, synced: false });
       expect(folders.get('receipts-2026')?.synced).toBe(false);
       expect(mirrored()).toEqual([]);
+    });
+
+    it('syncs a folder again that is no longer hidden', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'receipts', displayName: 'Receipts', isHidden: true });
+      await round();
+      expect((await stored()).get('receipts')).toMatchObject({ isHidden: true, synced: false });
+
+      graph.changeFolder('receipts', { isHidden: false });
+      await round();
+
+      expect((await stored()).get('receipts')).toMatchObject({ isHidden: false, synced: true });
     });
 
     it('syncs a folder again that was moved back out of Deleted Items', async () => {
@@ -506,6 +555,52 @@ describe('the folder round (5.5)', () => {
         displayName: 'Plans',
         synced: true,
       });
+    });
+
+    it('takes out a folder that the listing names first and then marks as removed', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'projects', displayName: 'Projects' });
+      await round();
+      await mirror('in-projects', 'projects');
+
+      answerWith([
+        { id: 'projects', displayName: 'Plans' },
+        { id: 'projects', '@removed': { reason: 'deleted' } },
+      ]);
+      await round();
+
+      expect((await stored()).has('projects')).toBe(false);
+      expect(mirrored()).toEqual([]);
+    });
+
+    it('keeps a folder that the listing marks as removed and then names again', async () => {
+      await round();
+      await mirror('in-archive', 'archive-id');
+
+      answerWith([
+        { id: 'archive-id', '@removed': { reason: 'changed' } },
+        { id: 'archive-id', displayName: 'Archive', parentFolderId: ROOT_FOLDER_ID, isHidden: false },
+      ]);
+      await round();
+
+      expect((await stored()).get('archive-id')).toMatchObject({
+        wellKnownName: 'archive',
+        synced: true,
+      });
+      expect(mirrored()).toEqual(['in-archive']);
+    });
+
+    it.each(['deleted', 'changed'])('takes out a folder that the listing marks as removed, whatever the reason: %s', async (reason) => {
+      const { graph } = world;
+      graph.addFolder({ id: 'projects', displayName: 'Projects' });
+      await round();
+      await mirror('in-projects', 'projects');
+
+      answerWith([{ id: 'projects', '@removed': { reason } }]);
+      await round();
+
+      expect((await stored()).has('projects')).toBe(false);
+      expect(mirrored()).toEqual([]);
     });
 
     it('takes a folder it does not know as not hidden when the entry does not say', async () => {
@@ -667,6 +762,36 @@ describe('the folder round (5.5)', () => {
       expect(state()).toMatchObject({ root_folder_id: null, folders_delta_link: null });
     });
 
+    it('changes nothing when the folders that are stored cannot be read (step 1)', async () => {
+      const { accountId, graph, mirror: stores } = world;
+      graph.addFolder({ id: 'receipts', displayName: 'Receipts' });
+      await round();
+      await mirror('in-receipts', 'receipts');
+      const folders = stores.folders.rows();
+      const states = stores.syncStates.rows();
+      const broken = new Error('The database is away.');
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: stores.syncStates,
+        folders: {
+          ...stores.folders,
+          list: async () => {
+            throw broken;
+          },
+        },
+        messages: stores.messages,
+        deliveries: world.deliveries,
+      });
+
+      // Folders that cannot be read are not folders that are gone.
+      expect(await failureOf(sync.runFolderRound())).toBe(broken);
+      expect(stores.folders.rows()).toEqual(folders);
+      expect(stores.syncStates.rows()).toEqual(states);
+      expect(mirrored()).toEqual(['in-receipts']);
+    });
+
     it('changes nothing when the mailbox cannot be reached through Graph', async () => {
       const { graph, mirror: stores } = world;
       graph.addFolder({ id: 'receipts', displayName: 'Receipts' });
@@ -702,6 +827,70 @@ describe('the folder round (5.5)', () => {
       expect((await stored()).get('travel')?.synced).toBe(true);
       // It read the changes again, from the link the newer round had stored.
       expect(graph.requests.map((request) => request.url)).toContain(newer);
+      expect(state().folders_delta_link).toBe(graph.lastLink('delta', 'folders'));
+      expect(state().folders_delta_link).not.toBe(newer);
+    });
+
+    it('starts again when another round stores its tree after it has read the link and before it reads the folders (step 1)', async () => {
+      const { graph, mirror: stores, accountId } = world;
+      await round();
+      const older = graph.lastLink('delta', 'folders');
+      // Step 1 takes two reads: the link with the root, and the folders. Just before the later
+      // of the two, whichever it is, another round finds a new folder and stores its tree.
+      const asked = new Set<'link' | 'folders'>();
+      let newer: string | null = null;
+      const beforeItReads = async (what: 'link' | 'folders'): Promise<void> => {
+        asked.add(what);
+        if (asked.size === 2 && newer === null) {
+          graph.addFolder({ id: 'travel', displayName: 'Travel' });
+          await round();
+          newer = graph.lastLink('delta', 'folders');
+        }
+      };
+      // Every tree that the round hands to the store: the link it goes with, and the answer.
+      const handed: Array<{ oldLink: string | null; stored: boolean }> = [];
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: {
+          ...stores.syncStates,
+          async get(account) {
+            await beforeItReads('link');
+            return stores.syncStates.get(account);
+          },
+        },
+        folders: {
+          ...stores.folders,
+          async list(account) {
+            await beforeItReads('folders');
+            return stores.folders.list(account);
+          },
+          async storeTree(account, tree) {
+            const wasStored = await stores.folders.storeTree(account, tree);
+            handed.push({ oldLink: tree.oldLink, stored: wasStored });
+            return wasStored;
+          },
+        },
+        messages: stores.messages,
+        deliveries: world.deliveries,
+      });
+
+      await sync.runFolderRound();
+
+      // The other round stored its tree, under a link of its own.
+      expect(newer).not.toBeNull();
+      expect(newer).not.toBe(older);
+      // The link was read first, so the first tree went to the store with the older link and
+      // was refused (step 4). The round then started again, from the link of the other round.
+      // Had the folders been read first, the older folders would have gone with the newer link,
+      // and the store would have taken them.
+      expect(handed).toEqual([
+        { oldLink: older, stored: false },
+        { oldLink: newer, stored: true },
+      ]);
+      // So the folder that the other round found is still in the tree.
+      expect((await stored()).get('travel')).toMatchObject({ displayName: 'Travel', synced: true });
       expect(state().folders_delta_link).toBe(graph.lastLink('delta', 'folders'));
       expect(state().folders_delta_link).not.toBe(newer);
     });
@@ -776,6 +965,42 @@ describe('the folder round (5.5)', () => {
       expect(requested).not.toBeNull();
       expect(Date.parse(requested ?? '')).toBeGreaterThanOrEqual(before);
       expect(Date.parse(requested ?? '')).toBeLessThanOrEqual(Date.now());
+    });
+
+    it('requests a catch-up when the setup of a synced folder was cut off after it had its window', async () => {
+      await round();
+      await completeMailboxSetup();
+      for (const id of await syncedFolders()) {
+        if (id !== 'archive-id') {
+          await setUp(id);
+        }
+      }
+      // The setup of the Archive has stored its first messages and its window, and no more.
+      const begun = await world.mirror.folders.beginSetup(world.accountId, 'archive-id', {
+        syncedFrom: '1970-01-01T00:00:00Z',
+      });
+      expect(begun).toBe(true);
+      expect(state().catch_up_requested_at).toBeNull();
+
+      await round();
+
+      expect(state().catch_up_requested_at).not.toBeNull();
+    });
+
+    it('requests a catch-up for a new folder while another catch-up is running', async () => {
+      const { graph, mirror: stores, accountId } = world;
+      await round();
+      await completeMailboxSetup();
+      for (const id of await syncedFolders()) {
+        await setUp(id);
+      }
+      // A catch-up is running, and it has read the list of the folders already.
+      expect(await stores.syncStates.claimCatchUp(accountId, new Date().toISOString())).toBe(true);
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+
+      await round();
+
+      expect(state().catch_up_requested_at).not.toBeNull();
     });
 
     it('requests none while the mailbox setup is not complete', async () => {

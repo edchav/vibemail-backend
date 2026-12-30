@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { sign } from 'jsonwebtoken';
 import type { SignOptions } from 'jsonwebtoken';
 
+import type { AccountRow } from '../../src/db/accounts';
 import { createInMemoryAccountStore } from '../../src/db/accounts.memory';
 import type { InMemoryAccountStore } from '../../src/db/accounts.memory';
 import type { TreeFolder } from '../../src/db/folders';
@@ -28,6 +29,8 @@ import { createFakeGraph } from './fake-graph';
 import type { FakeGraph } from './fake-graph';
 import { createFakeMicrosoft } from './fake-microsoft';
 import type { FakeMicrosoft } from './fake-microsoft';
+import { openSealedTokenCache, parseTokenCache, sealTokenCache } from './sealed-token-cache';
+import type { SerializedTokenCache } from './sealed-token-cache';
 import { TEST_CLIENT_ID, TEST_CLIENT_SECRET, TEST_FRONTEND_URL, testEnv } from './test-env';
 import type { TestEnv } from './test-env';
 import type { LoggedLine } from './webhook-world';
@@ -257,9 +260,13 @@ export function createApiWorld(options: ApiWorldOptions = {}): ApiWorld {
 
 /**
  * Puts a note in the place of every store: what was asked of it goes into `asked`, as
- * `store.operation`, and is then done. For a test that says what a request read or wrote.
+ * `store.operation`, and is then done, unless `fails` says of this call that it fails. For a
+ * test that says what a request read or wrote, or that lets one call of a store fail.
  */
-export function watched(asked: string[]): (stores: Stores) => Stores {
+export function watched(
+  asked: string[],
+  fails: () => boolean = () => false,
+): (stores: Stores) => Stores {
   const watch = <T extends object>(name: string, store: T): T =>
     new Proxy(store, {
       get(target, property, receiver) {
@@ -270,7 +277,9 @@ export function watched(asked: string[]): (stores: Stores) => Stores {
         const operation = value as (...given: unknown[]) => unknown;
         return (...given: unknown[]): unknown => {
           asked.push(`${name}.${property}`);
-          return operation.apply(target, given);
+          return fails()
+            ? Promise.reject(new Error('The database gave no answer.'))
+            : operation.apply(target, given);
         };
       },
     });
@@ -280,6 +289,38 @@ export function watched(asked: string[]): (stores: Stores) => Stores {
     folders: watch('folders', stores.folders),
     messages: watch('messages', stores.messages),
     deliveries: watch('deliveries', stores.deliveries),
+  });
+}
+
+/**
+ * Notes who opens the sealed token cache: `opened` gets the id of the account for every read of
+ * its row in which the cache was taken. A read for the status of the account alone, such as the
+ * JWT check's (3.2) or the catch-up's (5.10), takes none. A unit of work opens the cache once
+ * (3.3), so the list tells the units of work apart.
+ */
+export function watchedTokenCache(opened: string[]): (stores: Stores) => Stores {
+  return (stores) => ({
+    ...stores,
+    accounts: {
+      ...stores.accounts,
+      getTokens: async (accountId) => {
+        const tokens = await stores.accounts.getTokens(accountId);
+        if (tokens === null) {
+          return null;
+        }
+        let taken = false;
+        return {
+          ...tokens,
+          get tokenCacheCiphertext() {
+            if (!taken) {
+              taken = true;
+              opened.push(accountId);
+            }
+            return tokens.tokenCacheCiphertext;
+          },
+        };
+      },
+    },
   });
 }
 
@@ -308,6 +349,34 @@ export async function signedIn(
 /** The body of an answer, as the JSON it is. */
 export async function jsonOf(response: Response): Promise<Record<string, unknown>> {
   return (await response.json()) as Record<string, unknown>;
+}
+
+/** The row of an account, as the store holds it now. */
+export function accountOf(world: ApiWorld, accountId: string): AccountRow {
+  const row = world.accounts.rows().find((candidate) => candidate.id === accountId);
+  if (row === undefined) {
+    throw new Error('The store holds no such account.');
+  }
+  return row;
+}
+
+/**
+ * Puts another token cache in the store for an account, sealed the way 3.3 says and with the
+ * key of this engine, so that the engine can open it.
+ */
+export async function changeStoredCache(
+  world: ApiWorld,
+  accountId: string,
+  change: (cache: SerializedTokenCache) => void,
+): Promise<void> {
+  const row = accountOf(world, accountId);
+  const key = world.env.ENCRYPTION_KEY ?? '';
+  const cache = parseTokenCache(openSealedTokenCache(row.token_cache_ciphertext ?? '', accountId, key));
+  change(cache);
+  await world.accounts.updateAccountTokens(accountId, {
+    tokenCacheCiphertext: sealTokenCache(JSON.stringify(cache), accountId, key),
+    grantedScopes: row.granted_scopes,
+  });
 }
 
 /** An account that exists in the stores without a sign-in: for a test that needs a second one. */

@@ -17,6 +17,12 @@ import { throughTheWaits } from '../helpers/sync-world';
 // Microsoft is faked at the HTTP boundary (CONTRACT.md 2.2): the engine's own code, the real MSAL
 // and the real Graph client run, and only `fetch` is replaced. No test here uses a network.
 
+// A test that runs out of its time never reaches its `finally`, and would leave its faked clock
+// to the tests after it.
+afterEach(() => {
+  jest.useRealTimers();
+});
+
 // FIELDS of CONTRACT.md 3.4, written out here so that a change to the engine's list shows.
 const FIELDS =
   'id,conversationId,internetMessageId,parentFolderId,subject,bodyPreview,body,from,sender,' +
@@ -78,6 +84,56 @@ const CALLS: Array<[string, Call]> = [
       mailbox.listMessageChanges({ folderId: 'inbox-id', since: '2026-12-01T00:00:00Z' }),
   ],
   ['getMessage', (mailbox) => mailbox.getMessage('message-1')],
+];
+
+// The listings that go on from a cursor and can find their folder gone. CALLS has none of them:
+// every listing there starts without a cursor. Each entry gets its cursor from Graph first, and
+// returns the call that hands it back.
+const CALLS_BY_CURSOR: Array<[string, (world: GraphWorld) => Promise<Call>]> = [
+  [
+    'a listing of changes by the stored cursor',
+    async (world) => {
+      const first = await world
+        .mailbox('background')
+        .listMessageChanges({ folderId: 'inbox-id', since: '2026-12-01T00:00:00Z' });
+      if (first.status !== 'complete') {
+        throw new Error('Expected a listing that has ended.');
+      }
+      return (mailbox) =>
+        mailbox.listMessageChanges({ folderId: 'inbox-id', cursor: first.syncCursor });
+    },
+  ],
+  [
+    'a next page of changes',
+    async (world) => {
+      world.graph.maxPageSize = 1;
+      world.graph.addMessage('inbox-id');
+      world.graph.addMessage('inbox-id');
+      const first = await world
+        .mailbox('background')
+        .listMessageChanges({ folderId: 'inbox-id', since: '2026-12-01T00:00:00Z' });
+      if (first.status !== 'more') {
+        throw new Error('Expected a listing that goes on.');
+      }
+      return (mailbox) =>
+        mailbox.listMessageChanges({ folderId: 'inbox-id', cursor: first.nextCursor });
+    },
+  ],
+  [
+    'a next page of messages',
+    async (world) => {
+      world.graph.addMessage('inbox-id');
+      world.graph.addMessage('inbox-id');
+      const first = await world
+        .mailbox('background')
+        .listMessages({ folderId: 'inbox-id', limit: 1 });
+      if (first.status !== 'page' || first.nextCursor === null) {
+        throw new Error('Expected a page with a cursor.');
+      }
+      const cursor = first.nextCursor;
+      return (mailbox) => mailbox.listMessages({ folderId: 'inbox-id', limit: 1, cursor });
+    },
+  ],
 ];
 
 const STANDARD_FOLDERS = [
@@ -474,6 +530,63 @@ describe('listMessages', () => {
 
     expectProviderError(error, 'PROVIDER_UNAVAILABLE');
   });
+
+  test('fetchedAt of every listed message is the moment the request was sent, and not the moment the answer came (5.12)', async () => {
+    const world = await createGraphWorld();
+    world.graph.addMessage('inbox-id');
+    world.graph.addMessage('inbox-id');
+    const mailbox = world.mailbox('interactive');
+    const letGraphAnswer = world.graph.holdNext();
+    const arrived = world.graph.nextRequest();
+    jest.useFakeTimers();
+    try {
+      const listing = mailbox.listMessages({ folderId: 'inbox-id', limit: 50 });
+      await arrived;
+      const sent = Date.now();
+      // Graph takes three seconds over its answer.
+      await jest.advanceTimersByTimeAsync(3_000);
+      letGraphAnswer();
+      const result = await listing;
+
+      const fetchedAt =
+        result.status === 'page'
+          ? result.messages.map((message) => Date.parse(message.fetchedAt))
+          : [];
+      expect(fetchedAt).toEqual([sent, sent]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // The request that produced the copy is the one that Graph answered with it (5.12). A copy
+  // that carried the moment of an earlier try would pass for older than it is.
+  test('fetchedAt of a listing that was tried twice is the moment the second request was sent (5.12)', async () => {
+    const world = await createGraphWorld();
+    world.graph.addMessage('inbox-id');
+    const mailbox = world.mailbox('background');
+    world.graph.answerNext(503, graphError('ServiceUnavailable'));
+    const firstTry = world.graph.nextRequest();
+    jest.useFakeTimers();
+    try {
+      const listing = mailbox.listMessages({ folderId: 'inbox-id', limit: 50 });
+      await firstTry;
+      const secondTry = world.graph.nextRequest();
+      // Background work waits a second before it tries again (3.4).
+      await jest.advanceTimersByTimeAsync(1_000);
+      await secondTry;
+      const sent = Date.now();
+      const result = await listing;
+
+      const fetchedAt =
+        result.status === 'page'
+          ? result.messages.map((message) => Date.parse(message.fetchedAt))
+          : [];
+      expect(fetchedAt).toEqual([sent]);
+      expect(world.graph.requests).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('a message from Graph (C-3)', () => {
@@ -540,6 +653,43 @@ describe('a message from Graph (C-3)', () => {
         fetchedAt: expect.stringMatching(ISO_UTC),
       },
     });
+  });
+
+  // The mirror is the copy that the user gets, so what was written stays as it was written. The
+  // limits of 4.3 are those of a message that is sent, and not of one that comes.
+  test('keeps every text, name, address and link as Graph sent it', async () => {
+    const world = await createGraphWorld();
+    const content = `\r\n  <p>${'x'.repeat(1_100_000)}</p>\r\n`;
+    const people = [
+      { name: 'someone@outlook.com', address: 'someone@outlook.com' },
+      ...Array.from({ length: 600 }, (_, at) => ({ name: `Person ${at}`, address: `person-${at}@example.com` })),
+    ];
+    const sent = {
+      subject: `  Re: two  spaces ${'s'.repeat(300)} `,
+      // The 255 characters that a preview can have (6.1), the last two of them white space.
+      bodyPreview: `${'p'.repeat(253)} \n`,
+      categories: ['Travel', 'Red category', 'Blue category'],
+      webLink: 'https://outlook.live.com/owa/?ItemID=AQMk%2BOne%3D&exvsurl=1&viewmodel=ReadMessageItem',
+    };
+    const id = world.graph.addMessage('inbox-id', {
+      ...sent,
+      body: { contentType: 'html', content },
+      from: { emailAddress: { name: ' Sam Rivera ', address: 'Sam.Rivera@Example.com' } },
+      toRecipients: people.map((emailAddress) => ({ emailAddress })),
+    });
+
+    const result = await world.mailbox('interactive').getMessage(id);
+
+    if (result.status !== 'found') {
+      throw new Error('Expected the message.');
+    }
+    expect(result.message).toMatchObject({
+      ...sent,
+      from: { name: ' Sam Rivera ', address: 'Sam.Rivera@Example.com' },
+      toRecipients: people,
+    });
+    // Compared like this because a failure would print 1 MB otherwise.
+    expect(result.message.body.content === content).toBe(true);
   });
 
   test('with the least that Graph can send, it gets the values of an empty message', async () => {
@@ -633,6 +783,30 @@ describe('a message from Graph (C-3)', () => {
     });
   });
 
+  // Graph names the type of an entry that is more than a message, and an invitation to a meeting is
+  // one. Outlook shows it in the Inbox as any other mail, and a listing upserts every message (5.6).
+  test('an invitation to a meeting is a message like any other, in a listing and on its own', async () => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('interactive');
+    const id = world.graph.addMessage('inbox-id', { '@odata.type': '#microsoft.graph.eventMessageRequest' });
+
+    expect(await mailbox.listMessages({ folderId: 'inbox-id', limit: 50 })).toMatchObject({
+      status: 'page',
+      messages: [{ id }],
+    });
+    expect(await mailbox.getMessage(id)).toMatchObject({ status: 'found', message: { id } });
+  });
+
+  test('a body whose content is null gets an empty one: neither the row nor the API has a null there (6.1, 6.3)', async () => {
+    const world = await createGraphWorld();
+    const id = world.graph.addMessage('inbox-id', { body: { contentType: 'html', content: null } });
+
+    expect(await world.mailbox('interactive').getMessage(id)).toMatchObject({
+      status: 'found',
+      message: { id, body: { contentType: 'html', content: '' } },
+    });
+  });
+
   test('a value the contract does not know becomes the plain one', async () => {
     const world = await createGraphWorld();
     const id = world.graph.addMessage('inbox-id', {
@@ -675,6 +849,49 @@ describe('a message from Graph (C-3)', () => {
       message: { flagStatus: status },
     });
   });
+
+  test.each(['focused', 'other'])(
+    'the inference classification %s is kept',
+    async (classification) => {
+      const world = await createGraphWorld();
+      const id = world.graph.addMessage('inbox-id', { inferenceClassification: classification });
+
+      expect(await world.mailbox('interactive').getMessage(id)).toMatchObject({
+        message: { inferenceClassification: classification },
+      });
+    },
+  );
+
+  // Where another test of this file looks at the two values, they are both true or both false,
+  // so it would not notice if one of them were filled from the other.
+  test.each<[string, boolean, boolean]>([
+    ['read and has no attachments', true, false],
+    ['unread and has attachments', false, true],
+  ])('a message that is %s is reported as such', async (_label, isRead, hasAttachments) => {
+    const world = await createGraphWorld();
+    const id = world.graph.addMessage('inbox-id', { isRead, hasAttachments });
+
+    expect(await world.mailbox('interactive').getMessage(id)).toMatchObject({
+      message: { isRead, hasAttachments },
+    });
+  });
+
+  // A list that is there and holds nothing. The test of the least that Graph can send only
+  // leaves the lists out.
+  test.each(['toRecipients', 'ccRecipients', 'bccRecipients', 'replyTo', 'categories'] as const)(
+    'a message whose %s Graph sends as an empty list keeps it as one',
+    async (list) => {
+      const world = await createGraphWorld();
+      const id = world.graph.addMessage('inbox-id', { [list]: [] });
+
+      const result = await world.mailbox('interactive').getMessage(id);
+
+      if (result.status !== 'found') {
+        throw new Error('Expected the message.');
+      }
+      expect(result.message[list]).toStrictEqual([]);
+    },
+  );
 
   test('a body that Graph sends as text is kept as text', async () => {
     const world = await createGraphWorld();
@@ -977,6 +1194,8 @@ describe('listMessageChanges', () => {
     ['the code SYNCSTATENOTFOUND under another status', 400, 'SYNCSTATENOTFOUND'],
     // Background work would try a 503 again. The code says that this one is final.
     ['the code SyncStateNotFound under 503', 503, 'SyncStateNotFound'],
+    // Without this code a 404 says that the folder is gone.
+    ['the code SyncStateNotFound under 404', 404, 'SyncStateNotFound'],
   ])('a cursor that Graph answers with %s has expired (T3.14)', async (_label, status, code) => {
     const world = await createGraphWorld();
     const mailbox = world.mailbox('background');
@@ -996,6 +1215,21 @@ describe('listMessageChanges', () => {
 
     expect(second).toEqual({ status: 'cursor-expired' });
     expect(world.graph.requests).toHaveLength(2);
+  });
+
+  test('a 404 whose body breaks off is a request that failed: it does not say that the folder is gone', async () => {
+    const world = await createGraphWorld();
+    // Graph cannot reach the mailbox. The code that says so is in the body, which does not arrive.
+    world.graph.mailboxEnabled = false;
+    world.graph.breakNext();
+
+    const error = await failureOf(
+      world
+        .mailbox('interactive')
+        .listMessageChanges({ folderId: 'inbox-id', since: '2026-12-01T00:00:00Z' }),
+    );
+
+    expect(error).toBeInstanceOf(ProviderError);
   });
 
   test('with a start there is no cursor to expire: 410 is a failure', async () => {
@@ -1090,6 +1324,76 @@ describe('getMessage', () => {
     expect(fetchedAt).toBeGreaterThanOrEqual(before);
     expect(fetchedAt).toBeLessThanOrEqual(sent);
   });
+
+  // A unit of work has four requests in flight at most (3.4), so a fifth waits for its turn.
+  // The moment it was asked for is not the moment it was sent.
+  test('fetchedAt of a message whose request had to wait for its turn is the moment that request went out (5.12)', async () => {
+    const world = await createGraphWorld();
+    const id = world.graph.addMessage('inbox-id');
+    const mailbox = world.mailbox('interactive');
+    // The token is fetched now, so that the calls below go to Graph at once.
+    await mailbox.findWellKnownFolder('msgfolderroot');
+    const ahead: WellKnownFolderName[] = ['inbox', 'archive', 'drafts', 'sentitems'];
+    const letGraphAnswer = world.graph.holdAll();
+    jest.useFakeTimers();
+    try {
+      const asked = Date.now();
+      const others = Promise.all(ahead.map((name) => mailbox.findWellKnownFolder(name)));
+      const reading = mailbox.getMessage(id);
+      // Graph takes three seconds over the four, and the request for the message waits.
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(world.graph.inFlight()).toBe(4);
+      expect(world.graph.requests).toHaveLength(5);
+      const itsTurn = world.graph.nextRequest();
+      letGraphAnswer();
+      await itsTurn;
+      const sent = Date.now();
+      await others;
+      const result = await reading;
+
+      expect(sent - asked).toBe(3_000);
+      const fetchedAt = result.status === 'found' ? Date.parse(result.message.fetchedAt) : Number.NaN;
+      expect(fetchedAt).toBe(sent);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // A token that is about to run out is renewed before the request is sent (3.3), and Microsoft
+  // takes its time over that. The request went out when the new token was there.
+  test('fetchedAt of a message whose request had to wait for a new token is the moment that request went out (5.12)', async () => {
+    const world = await createGraphWorld();
+    const id = world.graph.addMessage('inbox-id');
+    const mailbox = world.mailbox('interactive');
+    jest.useFakeTimers();
+    try {
+      // The access token of the sign-in is good for an hour, and MSAL asks for a new one when
+      // less than 5 minutes of that are left (3.3).
+      jest.setSystemTime(Date.now() + 56 * 60_000);
+      const tokenRequests = world.microsoft.requests.length;
+      const letMicrosoftAnswer = world.microsoft.holdNext();
+      const atMicrosoft = world.microsoft.nextRequest();
+      const asked = Date.now();
+
+      const reading = mailbox.getMessage(id);
+      await atMicrosoft;
+      // Microsoft takes three seconds over the new token, and Graph has not been asked yet.
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(world.graph.requests).toEqual([]);
+      const atGraph = world.graph.nextRequest();
+      letMicrosoftAnswer();
+      await atGraph;
+      const sent = Date.now();
+      const result = await reading;
+
+      expect(world.microsoft.requests).toHaveLength(tokenRequests + 1);
+      expect(sent - asked).toBe(3_000);
+      const fetchedAt = result.status === 'found' ? Date.parse(result.message.fetchedAt) : Number.NaN;
+      expect(fetchedAt).toBe(sent);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('an answer from Graph that is not a success (3.4)', () => {
@@ -1148,6 +1452,37 @@ describe('an answer from Graph that is not a success (3.4)', () => {
       expectProviderError(error, 'PROVIDER_UNAVAILABLE');
       expect(world.graph.requests).toHaveLength(1);
     });
+  });
+
+  // A delta round asks by the cursor that its folder has stored, and a listing that goes on by
+  // the cursor of its last page. A mailbox code says there what it says to a first request:
+  // the request has failed, and nothing about the folder (3.4).
+  describe.each(['MailboxNotEnabledForRESTAPI', 'MailboxNotSupportedForRESTAPI'])(
+    '404 %s in answer to a cursor (5.10)',
+    (graphCode) => {
+      test.each(CALLS_BY_CURSOR)(
+        '%s fails, and the folder is not reported as gone',
+        async (_listing, arrange) => {
+          const world = await createGraphWorld();
+          const call = await arrange(world);
+          world.graph.answerNext(404, graphError(graphCode));
+
+          const error = await failureOf(call(world.mailbox('background')));
+
+          expect(expectProviderError(error, 'MAILBOX_NOT_AVAILABLE').providerCode).toBe(graphCode);
+        },
+      );
+    },
+  );
+
+  // An error is read by its status and its `error.code`, and never by the text of its message (3.4).
+  test('a 404 whose words name a mailbox code, and whose code is another, says that the message is gone', async () => {
+    const world = await createGraphWorld();
+    world.graph.answerNext(404, {
+      error: { code: 'ErrorItemNotFound', message: 'MailboxNotEnabledForRESTAPI is what another error says.' },
+    });
+
+    expect(await world.mailbox('interactive').getMessage('message-1')).toMatchObject({ status: 'gone' });
   });
 
   test('a 429 brings the Retry-After of Graph, copied as it came', async () => {
@@ -1237,6 +1572,40 @@ describe('a request that gets no answer (3.4)', () => {
       await waiting;
 
       expectProviderError(outcome, 'PROVIDER_TIMEOUT');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('the 10 seconds are for the whole answer: its body gets what its head has left of them', async () => {
+    const world = await createGraphWorld();
+    // The head of the answer takes 6 seconds, and its body never ends.
+    const slow: typeof fetch = async (input, init) => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 6_000);
+      });
+      return world.graph.fetch(input, init);
+    };
+    const mailbox = mailboxModule.createGraphMailbox({
+      tokens: world.auth.tokens(world.accountId),
+      fetch: slow,
+      mode: 'interactive',
+      webhookUrl: 'https://engine.example.com/webhook/graph',
+    });
+    world.graph.stallNext();
+    jest.useFakeTimers();
+    try {
+      let outcome: unknown = 'nothing yet';
+      const waiting = failureOf(mailbox.findWellKnownFolder('inbox')).then((error) => {
+        outcome = error;
+      });
+
+      await jest.advanceTimersByTimeAsync(9_999);
+      expect(outcome).toBe('nothing yet');
+      await jest.advanceTimersByTimeAsync(1);
+
+      expectProviderError(outcome, 'PROVIDER_TIMEOUT');
+      await waiting;
     } finally {
       jest.useRealTimers();
     }
@@ -1351,6 +1720,10 @@ describe('background work (3.4)', () => {
     ['a network error', (world) => world.graph.failNext(new TypeError('fetch failed'))],
     ['a timeout', (world) => world.graph.hangNext()],
     ['429', (world) => world.graph.answerNext(429, graphError('ApplicationThrottled'))],
+    // Every 5xx, and not only those that Graph documents for itself: a gateway sends others.
+    ['502', (world) => world.graph.answerNext(502, '<html>Bad gateway</html>')],
+    ['504', (world) => world.graph.answerNext(504, graphError('GatewayTimeout'))],
+    ['509', (world) => world.graph.answerNext(509, graphError('BandwidthLimitExceeded'))],
   ])('goes on when a try that ended in %s is followed by an answer', async (_label, arrange) => {
     const world = await createGraphWorld();
     const id = world.graph.addMessage('inbox-id');
@@ -1381,6 +1754,80 @@ describe('background work (3.4)', () => {
       expectProviderError(error, code);
       expect(world.graph.requests).toHaveLength(1);
       expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // A method that goes without the tries fails its whole step at one 503 of Graph: the sign-in,
+  // when it is the listing of the folders.
+  test.each<[string, (world: GraphWorld) => Promise<Call>]>([
+    ...CALLS.map(([method, call]): [string, (world: GraphWorld) => Promise<Call>] => [
+      method,
+      () => Promise.resolve(call),
+    ]),
+    ...CALLS_BY_CURSOR,
+    [
+      'a listing of the folders by the stored link',
+      async (world) => {
+        const first = await world.mailbox('background').listFolderChanges({ cursor: null });
+        if (first.status !== 'complete') {
+          throw new Error('Expected a listing that has ended.');
+        }
+        return (mailbox) => mailbox.listFolderChanges({ cursor: first.syncCursor });
+      },
+    ],
+  ])('tries %s up to three times', async (_label, prepare) => {
+    const world = await createGraphWorld();
+    const call = await prepare(world);
+    const before = world.graph.requests.length;
+    for (let tries = 0; tries < 3; tries += 1) {
+      world.graph.answerNext(503, graphError('ServiceUnavailable'));
+    }
+    jest.useFakeTimers();
+    try {
+      const error = await throughTheWaits(failureOf(call(world.mailbox('background'))));
+
+      expectProviderError(error, 'PROVIDER_UNAVAILABLE');
+      expect(world.graph.requests).toHaveLength(before + 3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test.each<[string, (world: GraphWorld) => void]>([
+    ['503', (world) => world.microsoft.answerNext(503, '<html>Service unavailable</html>')],
+    ['a network error', (world) => world.microsoft.failNext(new TypeError('fetch failed'))],
+  ])('tries again when the token request that comes before the call ends in %s', async (_label, arrange) => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('background');
+    arrange(world);
+    jest.useFakeTimers();
+    try {
+      // The access token of the sign-in has run out, so the call has to ask for a new one first.
+      jest.setSystemTime(Date.now() + 2 * 60 * 60_000);
+
+      expect(await throughTheWaits(mailbox.findWellKnownFolder('inbox'))).toBe('inbox-id');
+
+      expect(world.graph.requests).toHaveLength(1);
+      expect(world.accounts.rows()[0].status).toBe('active');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('every call of a unit of work has three tries of its own', async () => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('background');
+    jest.useFakeTimers();
+    try {
+      for (let calls = 1; calls <= 3; calls += 1) {
+        world.graph.answerNext(503, graphError('ServiceUnavailable'));
+        world.graph.answerNext(503, graphError('ServiceUnavailable'));
+
+        expect(await throughTheWaits(mailbox.findWellKnownFolder('inbox'))).toBe('inbox-id');
+        expect(world.graph.requests).toHaveLength(3 * calls);
+      }
     } finally {
       jest.useRealTimers();
     }
@@ -1487,6 +1934,38 @@ describe('background work (3.4)', () => {
     }
   });
 
+  // The wait before the third try goes by the second answer. How long the engine waits by itself after
+  // a wait that Graph has named, 1 second or 2, the contract does not say (3.4).
+  test.each<[string, Record<string, string>, number, Record<string, string>, number, number]>([
+    ['only the second answer names a time', {}, 1_000, { 'retry-after': '7' }, 6_999, 7_000],
+    ['only the first answer names a time', { 'retry-after': '7' }, 7_000, {}, 999, 2_000],
+  ])(
+    'waits before the third try as the second answer says: %s',
+    async (_label, first, firstWait, second, atLeast, atMost) => {
+      const world = await createGraphWorld();
+      const mailbox = world.mailbox('background');
+      world.graph.answerNext(429, graphError('ApplicationThrottled'), first);
+      world.graph.answerNext(429, graphError('ApplicationThrottled'), second);
+      const arrived = world.graph.nextRequest();
+      jest.useFakeTimers();
+      try {
+        const found = mailbox.findWellKnownFolder('inbox');
+        await arrived;
+        await jest.advanceTimersByTimeAsync(firstWait);
+        expect(world.graph.requests).toHaveLength(2);
+
+        await jest.advanceTimersByTimeAsync(atLeast);
+        expect(world.graph.requests).toHaveLength(2);
+        await jest.advanceTimersByTimeAsync(atMost - atLeast);
+
+        expect(world.graph.requests).toHaveLength(3);
+        expect(await found).toBe('inbox-id');
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
   test('waits a whole minute when Retry-After says so', async () => {
     const world = await createGraphWorld();
     const mailbox = world.mailbox('background');
@@ -1517,6 +1996,19 @@ describe('background work (3.4)', () => {
       expect(expectProviderError(error, 'RATE_LIMITED').retryAfter).toBe('61');
       expect(world.graph.requests).toHaveLength(1);
       expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('tries again when Microsoft refuses the token request for another reason than an ended grant', async () => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('background');
+    world.graph.refuseTokensIssuedSoFar();
+    world.microsoft.answerNext(401, { error: 'invalid_client', error_description: 'A made-up refusal.' });
+    jest.useFakeTimers();
+    try {
+      expect(await throughTheWaits(mailbox.findWellKnownFolder('inbox'))).toBe('inbox-id');
     } finally {
       jest.useRealTimers();
     }
@@ -1644,6 +2136,48 @@ describe('a token that Graph refuses (3.3)', () => {
     }
   });
 
+  // Without its query the repeat would take ten messages for the newest 50 of a folder, and a
+  // baseline of every message for the one of the folder's window.
+  test.each(CALLS)('what is asked for again is the same request (%s)', async (_label, call) => {
+    const world = await createGraphWorld();
+    world.graph.addMessage('inbox-id', { id: 'message-1' });
+    world.graph.answerNext(401, graphError('InvalidAuthenticationToken'));
+    world.graph.answerNext(503, graphError('ServiceUnavailable'));
+    jest.useFakeTimers();
+    try {
+      await throughTheWaits(call(world.mailbox('background')));
+
+      const asked = world.graph.requests.map(({ method, url, headers }) => ({
+        method,
+        url,
+        prefer: headers.prefer,
+      }));
+      expect(asked).toHaveLength(3);
+      expect(asked.slice(1)).toEqual([asked[0], asked[0]]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('the token is renewed once, also when the request that carries the new one gets no answer', async () => {
+    const world = await createGraphWorld();
+    const id = world.graph.addMessage('inbox-id');
+    const sentToMicrosoft = world.microsoft.requests.length;
+    world.graph.answerNext(401, graphError('InvalidAuthenticationToken'));
+    world.graph.failNext(new TypeError('fetch failed'));
+    jest.useFakeTimers();
+    try {
+      const result = await throughTheWaits(world.mailbox('background').getMessage(id));
+
+      expect(result).toMatchObject({ status: 'found', message: { id } });
+      expect(world.graph.requests).toHaveLength(3);
+      const sent = world.microsoft.requests.slice(sentToMicrosoft);
+      expect(sent.map((request) => request.form.grant_type)).toEqual(['refresh_token']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test('every call of a unit of work gets its own repeat', async () => {
     const world = await createGraphWorld();
     const mailbox = world.mailbox('interactive');
@@ -1691,6 +2225,71 @@ describe('the requests of one unit of work (3.4)', () => {
     expect(world.graph.mostInFlight).toBe(4);
     expect(world.graph.requests).toHaveLength(NAMES.length + 1);
     expect(found.slice(0, 2)).toEqual(['inbox-id', 'archive-id']);
+  });
+
+  test('a request that gets no answer gives its place back', async () => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('interactive');
+    for (let failures = 0; failures < 4; failures += 1) {
+      world.graph.failNext(new TypeError('fetch failed'));
+      expectProviderError(
+        await failureOf(mailbox.findWellKnownFolder('inbox')),
+        'PROVIDER_UNAVAILABLE',
+      );
+    }
+
+    const fifth = mailbox.findWellKnownFolder('inbox');
+    for (let turn = 0; turn < 20; turn += 1) {
+      await tick();
+    }
+
+    // Asked of the requests first: a call that waits for ever would only run out of its time.
+    expect(world.graph.requests).toHaveLength(5);
+    expect(await fifth).toBe('inbox-id');
+  });
+
+  test('each have 10 seconds from the moment they are sent, however long they waited for their turn', async () => {
+    const world = await createGraphWorld();
+    // Graph takes 6 seconds for every answer. Like the real fetch, a request that is given up fails.
+    const slow: typeof fetch = (input, init) =>
+      new Promise((resolve, reject) => {
+        const signal = init?.signal;
+        signal?.addEventListener('abort', () => reject(signal.reason));
+        setTimeout(() => {
+          world.graph.fetch(input, init).then(resolve, reject);
+        }, 6_000);
+      });
+    const mailbox = mailboxModule.createGraphMailbox({
+      tokens: world.auth.tokens(world.accountId),
+      fetch: slow,
+      mode: 'interactive',
+      webhookUrl: 'https://engine.example.com/webhook/graph',
+    });
+    jest.useFakeTimers();
+    try {
+      const found = await throughTheWaits(
+        Promise.all(NAMES.slice(0, 8).map((name) => mailbox.findWellKnownFolder(name))),
+      );
+
+      expect(found.slice(0, 2)).toEqual(['inbox-id', 'archive-id']);
+      expect(world.graph.requests).toHaveLength(8);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('are never more than four in flight when Graph refuses the token of them all', async () => {
+    const world = await createGraphWorld();
+    const mailbox = world.mailbox('background');
+    // The token is fetched now, so that the calls below go to Graph at once.
+    await mailbox.findWellKnownFolder('msgfolderroot');
+    world.graph.refuseTokensIssuedSoFar();
+
+    // Each of the first four ends while others wait, and is sent once more with a new token.
+    const found = await Promise.all(NAMES.map((name) => mailbox.findWellKnownFolder(name)));
+
+    expect(found.slice(0, 2)).toEqual(['inbox-id', 'archive-id']);
+    expect(world.graph.mostInFlight).toBeLessThanOrEqual(4);
   });
 
   test('a call that fails gives its place to the next', async () => {

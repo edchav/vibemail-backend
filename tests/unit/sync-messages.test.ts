@@ -1,6 +1,8 @@
 import { createSync } from '../../src/sync';
+import type { SyncOptions } from '../../src/sync';
 import { ProviderError } from '../../src/types/provider';
 import { graphError } from '../helpers/fake-graph';
+import type { FakeGraph } from '../helpers/fake-graph';
 import {
   addMail,
   changed,
@@ -49,6 +51,25 @@ describe('mailbox setup at the first sign-in (5.3)', () => {
   beforeEach(async () => {
     world = await createSyncWorld();
     look = lookInto(world);
+  });
+
+  it('finds the Inbox by its well-known name, in a mailbox of any language (5.1)', async () => {
+    const { graph } = world;
+    graph.changeFolder('inbox-id', { displayName: 'Bandeja de entrada' });
+    // A folder of the user's own that happens to be called Inbox.
+    graph.addFolder({ id: 'own-inbox', displayName: 'Inbox' });
+    const ids = addMail(graph, 'inbox-id', 3);
+
+    await world.sync().setUpMailbox();
+
+    expect(look.folder('inbox-id')).toMatchObject({
+      display_name: 'Bandeja de entrada',
+      well_known_name: 'inbox',
+    });
+    expect(look.folder('inbox-id').initial_synced_at).not.toBeNull();
+    expect(look.mirroredIn('inbox-id')).toEqual(ids);
+    // The catch-up after the sign-in loads the other one.
+    expect(look.folder('own-inbox').initial_synced_at).toBeNull();
   });
 
   it('loads the folder tree, and then the newest 50 messages of the Inbox (T2.2)', async () => {
@@ -112,6 +133,105 @@ describe('mailbox setup at the first sign-in (5.3)', () => {
       body_content: `<html><body><p>The body of ${id}</p></body></html>`,
     });
     // When the engine sent the request that brought this copy (5.12).
+    expect(Date.parse(row?.fetched_at ?? '')).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(row?.fetched_at ?? '')).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('stores the first 50 with the moment their request was sent, however long the answer takes (5.12)', async () => {
+    const { graph } = world;
+    const [id] = addMail(graph, 'inbox-id', 3);
+    const held = graph.holdFirst((request) => request.path === '/v1.0/me/mailFolders/inbox-id/messages');
+    const before = Date.now();
+    const setup = world.sync().setUpMailbox();
+    await held.arrived;
+    const sent = Date.now();
+    await pause(25);
+    held.release();
+    await setup;
+
+    const fetchedAt = Date.parse(look.row(id)?.fetched_at ?? '');
+    expect(fetchedAt).toBeGreaterThanOrEqual(before);
+    expect(fetchedAt).toBeLessThanOrEqual(sent);
+  });
+
+  it('stores every field of a Graph message under its own column of 6.1 (C-3)', async () => {
+    const { graph, accountId } = world;
+    // Every field has a value, and no two fields have the same one: `from` and `sender` are two
+    // people, the four lists of recipients differ, and so do the three times and the two
+    // booleans. A column that was filled from the wrong field would show.
+    const id = graph.addMessage('inbox-id', {
+      id: 'AQMkAD-quarterly_Numbers=',
+      conversationId: 'AAQkAGI2-conversation=',
+      internetMessageId: '<CAF1234@mail.example.com>',
+      subject: 'Quarterly numbers',
+      bodyPreview: 'Here are the numbers',
+      body: {
+        contentType: 'html',
+        content: '<html><body><b>Here</b> are the numbers</body></html>',
+      },
+      from: { emailAddress: { name: 'Sam Rivera', address: 'sam@example.com' } },
+      sender: { emailAddress: { name: 'Office of Sam', address: 'office@example.com' } },
+      toRecipients: [
+        { emailAddress: { name: 'Some One', address: 'someone@example.com' } },
+        { emailAddress: { address: 'second@example.com' } },
+      ],
+      ccRecipients: [{ emailAddress: { name: 'Copy', address: 'copy@example.com' } }],
+      bccRecipients: [{ emailAddress: { name: 'Hidden', address: 'hidden@example.com' } }],
+      replyTo: [{ emailAddress: { name: 'Replies', address: 'replies@example.com' } }],
+      receivedDateTime: '2026-12-19T14:30:00Z',
+      sentDateTime: '2026-12-19T14:29:57Z',
+      lastModifiedDateTime: '2026-12-19T15:00:00Z',
+      isRead: false,
+      hasAttachments: true,
+      importance: 'high',
+      inferenceClassification: 'focused',
+      // Of a flag only its status is kept (6.2).
+      flag: {
+        flagStatus: 'complete',
+        completedDateTime: { dateTime: '2026-12-20T09:00:00.0000000', timeZone: 'UTC' },
+      },
+      categories: ['Red category', 'Travel'],
+      webLink: 'https://outlook.live.com/owa/?ItemID=quarterly',
+    });
+    const before = Date.now();
+
+    await world.sync().setUpMailbox();
+
+    const row = look.row(id);
+    // The 26 columns of 6.1, and no other.
+    expect(row).toStrictEqual({
+      id: 'AQMkAD-quarterly_Numbers=',
+      account_id: accountId,
+      conversation_id: 'AAQkAGI2-conversation=',
+      internet_message_id: '<CAF1234@mail.example.com>',
+      parent_folder_id: 'inbox-id',
+      subject: 'Quarterly numbers',
+      body_preview: 'Here are the numbers',
+      body_content_type: 'html',
+      body_content: '<html><body><b>Here</b> are the numbers</body></html>',
+      from_recipient: { name: 'Sam Rivera', address: 'sam@example.com' },
+      sender: { name: 'Office of Sam', address: 'office@example.com' },
+      to_recipients: [
+        { name: 'Some One', address: 'someone@example.com' },
+        { name: null, address: 'second@example.com' },
+      ],
+      cc_recipients: [{ name: 'Copy', address: 'copy@example.com' }],
+      bcc_recipients: [{ name: 'Hidden', address: 'hidden@example.com' }],
+      reply_to: [{ name: 'Replies', address: 'replies@example.com' }],
+      received_date_time: '2026-12-19T14:30:00Z',
+      sent_date_time: '2026-12-19T14:29:57Z',
+      last_modified_date_time: '2026-12-19T15:00:00Z',
+      is_read: false,
+      has_attachments: true,
+      importance: 'high',
+      inference_classification: 'focused',
+      flag_status: 'complete',
+      categories: ['Red category', 'Travel'],
+      web_link: 'https://outlook.live.com/owa/?ItemID=quarterly',
+      fetched_at: expect.any(String),
+    });
+    expect(Object.keys(row ?? {})).toHaveLength(26);
+    // Two columns are the engine's own: the account, and when it requested this copy (5.12).
     expect(Date.parse(row?.fetched_at ?? '')).toBeGreaterThanOrEqual(before);
     expect(Date.parse(row?.fetched_at ?? '')).toBeLessThanOrEqual(Date.now());
   });
@@ -494,6 +614,93 @@ describe('folder setup (5.6)', () => {
     // The Inbox now holds 57 messages, and its newest 50 are in the mirror.
     expect(look.mirroredIn('inbox-id')).toEqual(ids.slice(7, 57));
     expect(look.folder('inbox-id').initial_synced_at).not.toBeNull();
+  });
+
+  it('takes out what a setup that was cut off left behind in a folder that is empty now', async () => {
+    const { graph } = world;
+    const ids = addMail(graph, 'inbox-id', 3);
+    const stop = graph.intercept((request) => (isBaseline(request) ? refused : undefined));
+    await failureOf(world.sync().setUpMailbox());
+    stop();
+    expect(look.mirrored()).toEqual(ids);
+
+    // No notification tells the engine of these.
+    graph.removeMessage(ids[0]);
+    graph.moveMessage(ids[1], 'deleteditems-id');
+    graph.moveMessage(ids[2], 'archive-id');
+    await world.sync().setUpMailbox();
+
+    expect(look.mirroredIn('inbox-id')).toEqual([]);
+    expect(look.mirrored()).toEqual([ids[2]]);
+  });
+
+  it('is not finished when the store cannot say what it holds of the folder, and the next setup repairs it (5.6, step 2)', async () => {
+    const { graph, mirror, accountId } = world;
+    const ids = addMail(graph, 'inbox-id', 5);
+    const stop = graph.intercept((request) => (isBaseline(request) ? refused : undefined));
+    await failureOf(world.sync().setUpMailbox());
+    stop();
+    // The setup that was cut off has stored all five. No notification tells the engine of this.
+    graph.removeMessage(ids[4]);
+    const broken = new Error('The database is away.');
+    const sync = createSync({
+      accountId,
+      mailbox: world.mailbox('background'),
+      accounts: world.accounts,
+      syncStates: mirror.syncStates,
+      folders: mirror.folders,
+      messages: {
+        ...mirror.messages,
+        listFolder: async () => {
+          throw broken;
+        },
+      },
+      deliveries: world.deliveries,
+    });
+
+    expect(await failureOf(sync.setUpMailbox())).toBe(broken);
+    expect(look.folder('inbox-id').initial_synced_at).toBeNull();
+
+    await world.sync().setUpMailbox();
+    expect(look.mirrored()).toEqual(ids.slice(0, 4));
+  });
+
+  it('keeps a message that an earlier setup left behind when it is older than the new window (5.2)', async () => {
+    const { graph } = world;
+    const ids = addMail(graph, 'inbox-id', 60);
+    const stop = graph.intercept((request) => (isBaseline(request) ? refused : undefined));
+    await failureOf(world.sync().setUpMailbox());
+    stop();
+    // The setup that was cut off has stored the numbers 11 to 60.
+    expect(look.mirrored()).toEqual(ids.slice(10));
+    const older = ids.slice(10, 13);
+    const left = older.map((id) => look.row(id));
+
+    // Three messages arrive, and no notification tells the engine: the newest 50 start at
+    // number 14 now.
+    const arrived = addMail(graph, 'inbox-id', 3, 61);
+    const before = graph.requests.length;
+    const startedAt = Date.now();
+    await world.sync().setUpMailbox();
+
+    const inbox = look.folder('inbox-id');
+    expect(Date.parse(inbox.synced_from ?? '')).toBe(Date.parse(receivedAt(14)));
+    expect(inbox.initial_synced_at).not.toBeNull();
+    // The baseline starts at the new window, so it does not list the numbers 11 to 13. The
+    // mirror holds them in this folder, so each of them was read again, and no other message.
+    const baselines = graph.requests.slice(before).filter(isBaseline);
+    expect(baselines.map((request) => request.query.$filter)).toEqual([
+      `receivedDateTime ge ${receivedAt(14)}`,
+    ]);
+    expect(messageFetches(graph, before).sort()).toEqual(older);
+    // Outlook still has them in the Inbox, so they stay, beside the newest 50.
+    expect(look.mirroredIn('inbox-id')).toEqual([...ids.slice(10), ...arrived]);
+    // Each row is the copy that was just read, and but for the time of that copy it is as it was.
+    const kept = older.map((id) => look.row(id));
+    expect(kept).toEqual(left.map((row) => ({ ...row, fetched_at: expect.any(String) })));
+    for (const row of kept) {
+      expect(Date.parse(row?.fetched_at ?? '')).toBeGreaterThanOrEqual(startedAt);
+    }
   });
 
   it('reads a message again that the baseline lists and then marks as removed', async () => {
@@ -920,6 +1127,22 @@ describe('applying an id (5.7)', () => {
       expect(look.row(three)).toBeUndefined();
     });
 
+    it('looks for it once when the folder round fails, however many messages are in it', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const mail = addMail(graph, 'travel', 9);
+      graph.intercept((request) =>
+        request.path === '/v1.0/me/mailFolders/delta' ? refused : undefined,
+      );
+      const before = graph.requests.length;
+
+      const failures = await world.sync().handleNotifications(changed(...mail));
+
+      expect(failures).not.toEqual([]);
+      expect(folderListings(graph, before)).toBe(1);
+      expect(look.state().catch_up_requested_at).not.toBeNull();
+    });
+
     it('looks for it once when two of its messages are applied at the same moment', async () => {
       const { graph } = world;
       graph.addFolder({ id: 'travel', displayName: 'Travel' });
@@ -978,29 +1201,78 @@ describe('applying an id (5.7)', () => {
       expect(look.row(id)).toMatchObject({ parent_folder_id: 'inbox-id' });
     });
 
-    it('requests a catch-up when the store cannot write the message', async () => {
+    type Stores = Pick<SyncOptions, 'folders' | 'messages'>;
+    const broken = new Error('The database is away.');
+    const isAway = async (): Promise<never> => {
+      throw broken;
+    };
+
+    it.each<[string, (graph: FakeGraph, id: string) => void, (stores: Stores) => Partial<Stores>]>([
+      [
+        'write the message',
+        (graph, id) => graph.changeMessage(id, { isRead: true }),
+        ({ messages }) => ({ messages: { ...messages, upsert: isAway } }),
+      ],
+      [
+        'delete the row of a message that is gone',
+        (graph, id) => graph.removeMessage(id),
+        ({ messages }) => ({ messages: { ...messages, remove: isAway } }),
+      ],
+      [
+        'delete the row of a message that is in Deleted Items now',
+        (graph, id) => graph.moveMessage(id, 'deleteditems-id'),
+        ({ messages }) => ({ messages: { ...messages, remove: isAway } }),
+      ],
+      [
+        'say whether it holds the message',
+        // The Archive is not loaded yet, so the engine has to ask (step 5).
+        (graph, id) => graph.moveMessage(id, 'archive-id'),
+        ({ messages }) => ({ messages: { ...messages, holds: isAway } }),
+      ],
+      [
+        'read the folder of the message',
+        (graph, id) => graph.changeMessage(id, { isRead: true }),
+        ({ folders }) => ({ folders: { ...folders, get: isAway } }),
+      ],
+      [
+        'read the folder that a folder round has just brought',
+        (graph, id) => {
+          // The Inbox is loaded, and no other folder is synced: the round asks for no catch-up.
+          graph.removeFolder('archive-id');
+          graph.addFolder({
+            id: 'brand-new',
+            displayName: 'Brand new',
+            parentFolderId: 'deleteditems-id',
+          });
+          graph.moveMessage(id, 'brand-new');
+        },
+        ({ folders }) => ({
+          folders: {
+            ...folders,
+            // A folder that the store does not hold is no failure: it leads to the round.
+            get: async (account, folderId) =>
+              (await folders.get(account, folderId)) === null ? null : isAway(),
+          },
+        }),
+      ],
+    ])('keeps the row as it was and requests a catch-up when the store cannot %s', async (_what, change, breakIt) => {
       const { graph, mirror, accountId } = world;
       const id = inbox[59];
-      graph.changeMessage(id, { isRead: true });
-      const broken = new Error('The database is away.');
+      const row = look.row(id);
+      change(graph, id);
       const sync = createSync({
         accountId,
         mailbox: world.mailbox('background'),
         accounts: world.accounts,
         syncStates: mirror.syncStates,
         folders: mirror.folders,
-        messages: {
-          ...mirror.messages,
-          upsert: async () => {
-            throw broken;
-          },
-        },
+        messages: mirror.messages,
         deliveries: world.deliveries,
+        ...breakIt(mirror),
       });
 
-      const failure = await failureOf(apply(id, sync));
-
-      expect(failure).toBe(broken);
+      expect(await failureOf(apply(id, sync))).toBe(broken);
+      expect(look.row(id)).toEqual(row);
       expect(look.state().catch_up_requested_at).not.toBeNull();
     });
 

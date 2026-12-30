@@ -277,6 +277,41 @@ describe('authenticate (3.2)', () => {
     });
   });
 
+  test.each<[string, (token: string) => Request]>([
+    ['in the query as access_token', (token) => new Request(`https://engine.example.com/api/v1/messages?access_token=${token}`)],
+    ['in the query as token', (token) => new Request(`https://engine.example.com/api/v1/messages?token=${token}`)],
+    ['in the query as jwt', (token) => new Request(`https://engine.example.com/api/v1/messages?jwt=${token}`)],
+    [
+      'in a cookie',
+      (token) =>
+        new Request('https://engine.example.com/api/v1/messages', {
+          headers: { Cookie: `token=${token}; jwt=${token}; access_token=${token}; vm_oauth=${token}` },
+        }),
+    ],
+    [
+      'in a header of another name',
+      (token) =>
+        new Request('https://engine.example.com/api/v1/messages', {
+          headers: { 'X-Access-Token': token, 'X-Authorization': `Bearer ${token}` },
+        }),
+    ],
+    [
+      'under the scheme Token',
+      (token) =>
+        new Request('https://engine.example.com/api/v1/messages', {
+          headers: { Authorization: `Token ${token}` },
+        }),
+    ],
+  ])('a good JWT %s, and not as `Authorization: Bearer`, is 401 UNAUTHENTICATED', async (_where, requestOf) => {
+    const world = await createWorld();
+
+    const refusal = await refusalOf(
+      authenticate(requestOf(tokenFor(world)), { key: world.key, accounts: world.accounts }),
+    );
+
+    expect(refusal.code).toBe('UNAUTHENTICATED');
+  });
+
   test('does not ask the store about a token that it refuses', async () => {
     const world = await createWorld();
     const touched: string[] = [];

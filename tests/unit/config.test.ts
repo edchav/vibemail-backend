@@ -87,6 +87,18 @@ describe('readConfig (8.1)', () => {
     expect(readConfig(testEnv({ CRON_SECRET: spaced })).cronSecret).toBe(spaced);
   });
 
+  test('a key of either kind, a client secret and an address keep the characters that such values have', () => {
+    const part = (): string => randomBytes(24).toString('base64url');
+    // The secret key of a Supabase project, and the older kind, which is a JWT.
+    for (const key of [`sb_secret_${part()}`, [part(), part(), part()].join('.')]) {
+      expect(readConfig(testEnv({ SUPABASE_SERVICE_ROLE_KEY: key })).database.serviceRoleKey).toBe(key);
+    }
+    const secret = `${part()}~.+/=${part()}`;
+    expect(readConfig(testEnv({ MICROSOFT_CLIENT_SECRET: secret })).microsoft.clientSecret).toBe(secret);
+    const addresses = ['kim+mail@example.com', "pat.o'neil_2@mail-2.example.com"];
+    expect(readConfig(testEnv({ ALLOWED_EMAILS: addresses.join(', ') })).allowedEmails).toEqual(addresses);
+  });
+
   test('ignores a variable that the engine does not read', () => {
     const config = readConfig(testEnv({ GRAPH_WEBHOOK_CLIENT_STATE: 'a-fixed-value', PATH: '/bin' }));
 
@@ -256,9 +268,10 @@ describe('readConfig (8.1)', () => {
     ['CRON_SECRET', 'sixteen\u2028letters-and-more', 'CRON_SECRET must be written in ASCII.'],
     ['SUPABASE_URL', 'the-test-project', 'SUPABASE_URL must be an http or https address.'],
     ['SUPABASE_URL', 'postgres://db.example.com', 'SUPABASE_URL must be an http or https address.'],
+    // The value stands in the name of the test, so the bytes of these four are always the same.
     [
       'JWT_SECRET',
-      randomBytes(31).toString('base64'),
+      Buffer.alloc(31, 'k').toString('base64'),
       'JWT_SECRET must hold at least 32 bytes, in base64.',
     ],
     [
@@ -268,17 +281,17 @@ describe('readConfig (8.1)', () => {
     ],
     [
       'ENCRYPTION_KEY',
-      randomBytes(31).toString('base64'),
+      Buffer.alloc(31, 'k').toString('base64'),
       'ENCRYPTION_KEY must hold exactly 32 bytes, in base64.',
     ],
     [
       'ENCRYPTION_KEY',
-      randomBytes(33).toString('base64'),
+      Buffer.alloc(33, 'k').toString('base64'),
       'ENCRYPTION_KEY must hold exactly 32 bytes, in base64.',
     ],
     [
       'ENCRYPTION_KEY',
-      `"${randomBytes(32).toString('base64')}"`,
+      `"${Buffer.alloc(32, 'k').toString('base64')}"`,
       'ENCRYPTION_KEY must hold exactly 32 bytes, in base64.',
     ],
     ['FRONTEND_URL', 'mail.example.com', 'FRONTEND_URL must be an http or https address without a fragment.'],
@@ -449,6 +462,18 @@ describe('readConfig (8.1)', () => {
       expect(readConfig(testEnv({ ALLOWED_EMAILS: value })).allowedEmails).toBeNull();
     });
 
+    test.each([' ', '   ', '\t', '\n'])('%j names nobody, and never means everybody', (value) => {
+      let allowed: string[] | null = [];
+      try {
+        allowed = readConfig(testEnv({ ALLOWED_EMAILS: value })).allowedEmails;
+      } catch {
+        // Settings that stop the engine let nobody in either.
+      }
+
+      // Null is the engine's word for "everybody".
+      expect(allowed).not.toBeNull();
+    });
+
     test('is a list of addresses, each without the space around it and in lower case', () => {
       const config = readConfig(
         testEnv({ ALLOWED_EMAILS: ' Sam@Example.com,kim@example.com ,\tLEE@EXAMPLE.ORG' }),
@@ -471,6 +496,8 @@ describe('readConfig (8.1)', () => {
     test.each([
       'http://localhost:3000/api/v1/auth/microsoft/callback',
       'http://localhost/api/v1/auth/microsoft/callback',
+      // A scheme and a host have no case.
+      'HTTP://LOCALHOST:3000/api/v1/auth/microsoft/callback',
     ])('is left out for %s', (redirectUri) => {
       expect(readConfig(testEnv({ MICROSOFT_REDIRECT_URI: redirectUri })).secureCookie).toBe(false);
     });

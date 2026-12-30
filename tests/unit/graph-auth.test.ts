@@ -462,6 +462,22 @@ describe('exchangeCode', () => {
         },
       ],
       [
+        'the ID token names the tenant of personal accounts, and the issuer of a directory',
+        (world) => {
+          world.microsoft.idTokenClaims = {
+            iss: `https://login.microsoftonline.com/${otherTenant}/v2.0`,
+          };
+        },
+      ],
+      [
+        'the ID token names the issuer without its version',
+        (world) => {
+          world.microsoft.idTokenClaims = {
+            iss: `https://login.microsoftonline.com/${PERSONAL_TENANT_ID}/`,
+          };
+        },
+      ],
+      [
         'the ID token has expired',
         (world) => {
           world.microsoft.idTokenClaims = { exp: Math.floor(Date.now() / 1000) - 1 };
@@ -587,6 +603,84 @@ describe('sealTokens', () => {
       refreshTokens: [issued.refreshToken],
       idTokens: [issued.idToken],
     });
+  });
+
+  // One instance of a function serves several requests at a time.
+  describe('two accounts at work at the same moment (3.3)', () => {
+    /** Two people have signed in. Microsoft spelled the scopes of each in another way. */
+    async function twoAccounts(world: World): Promise<[string, string]> {
+      world.microsoft.scope = SCOPES_AS_SHORT_NAMES;
+      const first = await signIn(world);
+      world.microsoft.user = {
+        oid: randomUUID(),
+        email: 'kim@example.com',
+        preferredUsername: 'kim@example.com',
+        name: 'Kim',
+      };
+      world.microsoft.scope = SCOPES_AS_URLS;
+      const second = await signIn(world);
+      return [first, second];
+    }
+
+    test('each is given its own access token, and neither is renewed without need', async () => {
+      const world = createWorld();
+      const accounts = await twoAccounts(world);
+
+      const given = await Promise.all(accounts.map((id) => world.auth.tokens(id).accessToken()));
+
+      expect(given).toEqual(world.microsoft.issued.map((tokens) => tokens.accessToken));
+      expect(refreshesSent(world)).toEqual([]);
+    });
+
+    test('when both grants have ended, both accounts are marked for a new sign-in', async () => {
+      const world = createWorld();
+      const accounts = await twoAccounts(world);
+      // The two rows were last written at different times.
+      await changeStoredCache(world, accounts[1], () => undefined);
+      world.microsoft.revokeGrant();
+
+      const failures = await Promise.all(
+        accounts.map((id) => failureOf(world.auth.tokens(id).accessToken({ forceRefresh: true }))),
+      );
+
+      failures.forEach((failure) => expectProviderError(failure, 'REAUTH_REQUIRED'));
+      expect(accounts.map((id) => rowOf(world, id).status)).toEqual(['reauth_required', 'reauth_required']);
+    });
+  });
+
+  test('every encryption has 12 bytes of IV of its own, and each of the 12 is random (A3)', async () => {
+    const world = createWorld();
+    const grant = await redeem(world);
+    const accountId = randomUUID();
+
+    const ivs: Buffer[] = [];
+    for (let count = 0; count < 64; count += 1) {
+      const [, iv] = (await grant.sealTokens(accountId)).split('.');
+      ivs.push(Buffer.from(iv, 'base64url'));
+    }
+
+    expect(ivs.map((iv) => iv.length)).toEqual(ivs.map(() => 12));
+    expect(new Set(ivs.map((iv) => iv.toString('hex'))).size).toBe(ivs.length);
+    // Of 64 random bytes at one place, fewer than 32 different ones do not happen by chance. A
+    // counter, a clock or a filled-up IV has a place where the byte stands still.
+    const differentAt = Array.from({ length: 12 }, (_, at) => new Set(ivs.map((iv) => iv[at])).size);
+    expect(Math.min(...differentAt)).toBeGreaterThanOrEqual(32);
+  });
+
+  test('two saves of one unit of work have an IV each (A3)', async () => {
+    const world = createWorld();
+    const accountId = await signIn(world);
+    const layer = world.auth.tokens(accountId);
+    const ivOfTheRow = (): string => rowOf(world, accountId).token_cache_ciphertext?.split('.')[1] ?? '';
+    const ivs = [ivOfTheRow()];
+
+    for (let count = 0; count < 3; count += 1) {
+      await layer.accessToken({ forceRefresh: true });
+      ivs.push(ivOfTheRow());
+    }
+
+    expect(refreshesSent(world)).toHaveLength(3);
+    expect(new Set(ivs).size).toBe(4);
   });
 
   test('sealing the same tokens twice gives two different texts (T1.5)', async () => {
@@ -1342,6 +1436,27 @@ describe('when Microsoft no longer honours the grant', () => {
     expect(row.token_cache_ciphertext).toBeNull();
   });
 
+  // The store in memory writes a row at the moment it is called, so code that does not wait for
+  // it goes unnoticed. A store that is reached over a network writes it later.
+  test('an account whose grant has ended is marked before the call fails, also in a store whose writes take a moment (3.3)', async () => {
+    const world = createWorld({
+      tokenStore: (accounts) =>
+        storeWith(accounts, {
+          async markReauthRequired(id, seenUpdatedAt) {
+            await settle();
+            return accounts.markReauthRequired(id, seenUpdatedAt);
+          },
+        }),
+    });
+    const accountId = await signIn(world);
+    world.microsoft.revokeGrant();
+
+    const error = await failureOf(world.auth.tokens(accountId).accessToken({ forceRefresh: true }));
+
+    expectProviderError(error, 'REAUTH_REQUIRED');
+    expect(rowOf(world, accountId)).toMatchObject({ status: 'reauth_required', token_cache_ciphertext: null });
+  });
+
   test('an account that already needs a new sign-in is refused without a request to Microsoft and without a write', async () => {
     const world = createWorld();
     world.microsoft.expiresIn = 290;
@@ -1546,6 +1661,56 @@ describe('when a token request fails for another reason', () => {
 
       expectProviderError(failure, 'PROVIDER_UNAVAILABLE');
       expect(rowOf(world, accountId)).toEqual(before);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a token request that ran out of time does not take the next one with it (A20)', async () => {
+    const world = createWorld();
+    const accountId = await signIn(world);
+    world.microsoft.hangNext();
+    const arrived = world.microsoft.nextRequest();
+    jest.useFakeTimers();
+    try {
+      const gaveUp = failureOf(world.auth.tokens(accountId).accessToken({ forceRefresh: true }));
+      await arrived;
+      await jest.advanceTimersByTimeAsync(10_000);
+      expectProviderError(await gaveUp, 'PROVIDER_UNAVAILABLE');
+    } finally {
+      jest.useRealTimers();
+    }
+
+    const token = await world.auth.tokens(accountId).accessToken({ forceRefresh: true });
+
+    expect(storedTokens(world, accountId).accessTokens).toEqual([token]);
+  });
+
+  // One instance of a function serves several requests at a time.
+  test('gives up after 10 seconds also when another token request came and went meanwhile (A20)', async () => {
+    const world = createWorld();
+    const first = await signIn(world);
+    world.microsoft.user = { oid: randomUUID(), email: 'kim@example.com', name: 'Kim' };
+    const second = await signIn(world);
+    world.microsoft.hangNext();
+    const arrived = world.microsoft.nextRequest();
+    jest.useFakeTimers();
+    try {
+      let failure: unknown = null;
+      void world.auth
+        .tokens(first)
+        .accessToken({ forceRefresh: true })
+        .catch((error: unknown) => {
+          failure = error;
+        });
+      await arrived;
+
+      await world.auth.tokens(second).accessToken({ forceRefresh: true });
+      await jest.advanceTimersByTimeAsync(9_999);
+      expect(failure).toBeNull();
+      await jest.advanceTimersByTimeAsync(1);
+
+      expectProviderError(failure, 'PROVIDER_UNAVAILABLE');
     } finally {
       jest.useRealTimers();
     }

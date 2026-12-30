@@ -1,6 +1,11 @@
+import { inspect } from 'node:util';
+
+import { createHandlers } from '../../src/handlers';
 import { ApiError } from '../../src/middleware/error';
 import { consoleLog, failureFields } from '../../src/middleware/log';
 import { ProviderError } from '../../src/types/provider';
+import { ENGINE_ORIGIN, LOGIN_PATH, signedIn } from '../helpers/api-world';
+import { testEnv } from '../helpers/test-env';
 
 // The engine's log (CONTRACT.md 3.7). What it may hold of a failure is decided in one place, so
 // that no caller writes a token, a clientState or a piece of a payload into it by accident.
@@ -47,12 +52,95 @@ describe('the log on the console', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
+  // A function file will give the handlers no log, and the tests of the endpoints give them one of
+  // their own. This one shows where the lines go when the engine runs.
+  test('is where the handlers write when they are given no log of their own', async () => {
+    const written: string[] = [];
+    for (const method of ['debug', 'error', 'info', 'log', 'warn'] as const) {
+      jest.spyOn(console, method).mockImplementation((...parts: unknown[]) => {
+        written.push(parts.map(String).join(' '));
+      });
+    }
+    const notAskedFor = () => {
+      throw new Error('With settings that cannot be read, nothing else is asked for.');
+    };
+    const { login } = createHandlers({
+      env: testEnv({ JWT_SECRET: undefined }),
+      stores: notAskedFor,
+      fetch: notAskedFor,
+      waitUntil: notAskedFor,
+    });
+
+    const response = await login(new Request(`${ENGINE_ORIGIN}${LOGIN_PATH}`));
+
+    expect(response.status).toBe(500);
+    // The log names the variable that is missing (8.1).
+    expect(written.join('\n')).toContain('JWT_SECRET');
+  });
+
   test('writes an event that has no fields', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     consoleLog('warn', 'something-happened');
 
     expect(warn.mock.calls).toEqual([['{"event":"something-happened"}']]);
+  });
+});
+
+// Most tests look at what is given to the log. A line that some file writes to the console by
+// itself, as one that was left there while a fault was looked for, passes by all of them.
+describe('what reaches the console besides the log (3.7)', () => {
+  const MESSAGES = '/api/v1/messages';
+  const RECEIVED = 'words-of-a-message-that-was-received';
+  const SENT = 'words-of-a-message-that-is-sent';
+
+  test('no request of a signed-in client writes a token, a JWT or the body of a message there', async () => {
+    const written: string[] = [];
+    for (const method of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir'] as const) {
+      jest.spyOn(console, method).mockImplementation((...parts: unknown[]) => {
+        written.push(inspect(parts, { depth: null }));
+      });
+    }
+    const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', { id: 'the-lunch', body: { contentType: 'html', content: `<p>${RECEIVED}</p>` } });
+    });
+    const expired = world.jwtFor(accountId, { options: { expiresIn: -60 } });
+    const { messages, message, folders } = world.handlers;
+    const lunch = {
+      subject: 'Lunch',
+      body: { contentType: 'text', content: SENT },
+      toRecipients: [{ address: 'sam@example.com' }],
+    };
+    const mark = (): Promise<Response> =>
+      world.call(message, 'PATCH', `${MESSAGES}/the-lunch`, { jwt, body: { isRead: true } });
+    const send = (body: unknown = lunch): Promise<Response> => world.call(messages, 'POST', MESSAGES, { jwt, body });
+
+    const answered = [
+      await world.call(messages, 'GET', MESSAGES, { jwt }),
+      await world.call(message, 'GET', `${MESSAGES}/the-lunch`, { jwt }),
+      await world.call(folders, 'GET', '/api/v1/folders', { jwt }),
+      await mark(),
+      await send(),
+      // What is refused, by the engine and by Graph, and what does not get to Graph.
+      await world.call(messages, 'GET', MESSAGES, { jwt: expired }),
+      await send({ ...lunch, subject: 42 }),
+    ];
+    for (const ask of [mark, send]) {
+      world.graph.answerNext(500, {});
+      answered.push(await ask());
+      world.graph.failNext(new Error('The connection was closed.'));
+      answered.push(await ask());
+    }
+
+    expect(answered.map((response) => response.status)).toEqual([200, 200, 200, 200, 202, 401, 400, 502, 502, 502, 502]);
+    const secrets = [
+      RECEIVED,
+      SENT,
+      jwt,
+      expired,
+      ...world.microsoft.issued.flatMap(({ accessToken, refreshToken }) => [accessToken, refreshToken ?? accessToken]),
+    ];
+    expect(secrets.filter((secret) => written.join('\n').includes(secret))).toEqual([]);
   });
 });
 

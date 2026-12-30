@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import crypto, { createHash, randomUUID } from 'node:crypto';
 
 import { SUBSCRIPTION_ID_MAX_LENGTH } from '../../src/db/sync-states';
 import { BODY_LIMIT_BYTES } from '../../src/middleware/body';
@@ -444,6 +444,36 @@ describe("an item that is not Microsoft's (4.8 step 2)", () => {
     ]);
   });
 
+  // A lifecycle event is an item like any other, and 5.9 acts only on one that passed this
+  // check. Acted on, each of the three would show here: a renewal or a new subscription is a
+  // request to Graph, a cleared subscription or a requested catch-up is a change in the store,
+  // and all of it is work for waitUntil.
+  test.each(['reauthorizationRequired', 'subscriptionRemoved', 'missed'])(
+    'that is a lifecycle event with a clientState that is not the one of its subscription leads to nothing: %s (5.9)',
+    async (event) => {
+      const { first } = world;
+      const genuine = first.graph.lifecycleEvent(event);
+      const real = String(genuine.clientState);
+      const lastChanged = `${real.slice(0, -1)}${real.endsWith('0') ? '1' : '0'}`;
+      // The event names a subscription that the store holds: only its clientState is wrong.
+      expect(genuine.subscriptionId).toBe(lookInto(first).state().subscription_id);
+
+      await expectDropped({ ...genuine, clientState: lastChanged });
+      // The clientState of another account is a genuine one, and opens nothing here (C-4).
+      await expectDropped({ ...genuine, clientState: ofSecond.clientState });
+      await expectDropped({ ...genuine, clientState: '' });
+
+      const dropped = { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 1 } };
+      expect(world.logged).toEqual([dropped, dropped, dropped]);
+
+      // With its own clientState the same event passes: nothing else kept the others out.
+      const response = await world.deliver(genuine);
+      expect(response.status).toBe(202);
+      expect(world.deliveries.rows().map((row) => row.account_id)).toEqual([first.accountId]);
+      await world.settled();
+    },
+  );
+
   it('with the stored hash in the place of the clientState: what the database holds opens nothing', async () => {
     const hash = lookInto(world.first).state().client_state_hash;
 
@@ -565,6 +595,20 @@ describe("an item that is not Microsoft's (4.8 step 2)", () => {
     expect(lookedUp).toEqual([[longest]]);
   });
 
+  it('gets the answer that a genuine one gets, to the last header', async () => {
+    const answerTo = async (item: Item): Promise<unknown> => {
+      const response = await world.deliver(item);
+      return [response.status, [...response.headers], await response.text()];
+    };
+
+    const toForged = await answerTo({ ...ofFirst, clientState: 'forged' });
+    const toGenuine = await answerTo(ofFirst);
+    await world.settled();
+
+    // Whoever sends a forged request learns nothing from what comes back.
+    expect(toForged).toEqual(toGenuine);
+  });
+
   it('is counted in the log, without anything it held', async () => {
     const forged = { ...ofFirst, clientState: 'the-forged-client-state' };
 
@@ -581,6 +625,34 @@ describe("an item that is not Microsoft's (4.8 step 2)", () => {
     expect(world.logged).toEqual([]);
   });
 
+  it('is dropped also beside a genuine item of the same subscription, whichever comes first', async () => {
+    const { first } = world;
+    // Mailbox setup has requested a catch-up, and its requests are not looked at here.
+    expect(await first.sync().runCatchUp()).toEqual({ status: 'completed' });
+    const id = String((ofFirst.resourceData as Item).id);
+    const forged = {
+      ...ofFirst,
+      clientState: 'forged',
+      resourceData: { ...(ofFirst.resourceData as Item), id: 'named-by-the-forged-item' },
+    };
+    const before = first.graph.requests.length;
+
+    await world.deliver(ofFirst, forged);
+    await world.settled();
+    await world.deliver(forged, ofFirst);
+    await world.settled();
+
+    // Each delivery had the one fetch of its genuine item, and nothing was asked for the other.
+    expect(first.graph.requests.slice(before).map((request) => request.path)).toEqual([
+      `/v1.0/me/messages/${id}`,
+      `/v1.0/me/messages/${id}`,
+    ]);
+    expect(world.logged).toEqual([
+      { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 1 } },
+      { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 1 } },
+    ]);
+  });
+
   it('does not keep the items beside it from being handled', async () => {
     const { first } = world;
     const id = String((ofFirst.resourceData as Item).id);
@@ -595,6 +667,64 @@ describe("an item that is not Microsoft's (4.8 step 2)", () => {
       { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 1 } },
     ]);
   });
+});
+
+describe('the check of a clientState against the stored hash (4.8 step 2)', () => {
+  // That a comparison takes the same time wherever two values differ cannot be measured in a
+  // test. What a test can hold is how the comparison is made: the clientState is hashed with
+  // SHA-256, and that hash and the stored one go to `timingSafeEqual`, whether they are the
+  // same or not.
+  const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+  /** What was given to a comparison, in hexadecimal. */
+  const hex = (bytes: ArrayBufferLike | NodeJS.ArrayBufferView): string =>
+    (ArrayBuffer.isView(bytes)
+      ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : Buffer.from(bytes)
+    ).toString('hex');
+
+  test.each<[string, (real: string) => string, boolean]>([
+    ['the clientState of its subscription', (real) => real, true],
+    [
+      'a clientState that differs in its last character',
+      (real) => `${real.slice(0, -1)}${real.endsWith('0') ? '1' : '0'}`,
+      false,
+    ],
+    ['a clientState that is one character longer', (real) => `${real}0`, false],
+    ['an empty clientState', () => '', false],
+    ['a clientState of 10,000 characters', () => 'c'.repeat(10_000), false],
+  ])(
+    'compares the SHA-256 hash of %s with the stored hash in constant time',
+    async (_what, sent, passes) => {
+      const world = await createWebhookWorld();
+      const { first } = world;
+      const [id] = addMail(first.graph, 'inbox-id', 1);
+      await first.sync().setUpMailbox();
+      const genuine = first.graph.notification(id);
+      const storedHash = lookInto(first).state().client_state_hash ?? '';
+      const clientState = sent(String(genuine.clientState));
+      const compared = jest.spyOn(crypto, 'timingSafeEqual');
+
+      const response = await world.deliver({ ...genuine, clientState });
+      // The look comes before the work that follows the answer has begun: what that work
+      // compares is not the webhook's check.
+      const calls = [...compared.mock.calls];
+      await world.settled();
+
+      expect(response.status).toBe(202);
+      // One call of the comparison, with two values of 32 bytes: the SHA-256 hash of what was
+      // sent and the hash that the store holds, in whichever order. A clientState of another
+      // length is compared like any other, so nothing that looks at it first ends the check early.
+      expect(calls.map(([one, other]) => [one.byteLength, other.byteLength])).toEqual([[32, 32]]);
+      expect(calls.map(([one, other]) => [hex(one), hex(other)].sort())).toEqual([
+        [sha256(clientState), storedHash].sort(),
+      ]);
+      // The genuine clientState passes, and no other. The comparison gives the right answer in
+      // each of these cases, so they do not tell whether the engine went by it or by a look of
+      // its own.
+      expect(world.handedOver).toHaveLength(passes ? 1 : 0);
+    },
+  );
 });
 
 describe('looking the subscriptions up (4.8 step 2, 6.7)', () => {
@@ -624,6 +754,34 @@ describe('looking the subscriptions up (4.8 step 2, 6.7)', () => {
     expect(world.logged).toEqual([
       { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 250 } },
     ]);
+  });
+
+  it('handles an item whichever lookup finds its subscription', async () => {
+    const world = await createWebhookWorld();
+    const { first, second } = world;
+    const [mine] = addMail(first.graph, 'inbox-id', 1);
+    const [theirs] = addMail(second.graph, 'inbox-id', 1);
+    await first.sync().setUpMailbox();
+    await second.sync().setUpMailbox();
+    first.graph.changeMessage(mine, { isRead: true });
+    second.graph.changeMessage(theirs, { isRead: true });
+    const unknown = Array.from({ length: 230 }, (_, at) => ({
+      subscriptionId: `unknown-${at}`,
+      clientState: 'abc',
+    }));
+
+    // The ids need three lookups. One account's subscription is found by the first of them, and
+    // the other's by the last.
+    const response = await world.deliver(
+      first.graph.notification(mine),
+      ...unknown,
+      second.graph.notification(theirs),
+    );
+    await world.settled();
+
+    expect(response.status).toBe(202);
+    expect(lookInto(first).row(mine)?.is_read).toBe(true);
+    expect(lookInto(second).row(theirs)?.is_read).toBe(true);
   });
 
   it('never has two lookups under way', async () => {
@@ -691,6 +849,10 @@ describe('looking the subscriptions up (4.8 step 2, 6.7)', () => {
 
     expect(response.status).toBe(202);
     expect(touched).toEqual([]);
+    // What is dropped is logged all the same, without its contents.
+    expect(world.logged).toEqual([
+      { level: 'warn', event: 'webhook-items-dropped', fields: { dropped: 3 } },
+    ]);
   });
 });
 

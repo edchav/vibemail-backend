@@ -1,21 +1,33 @@
+import { randomBytes } from 'node:crypto';
+
 import { BODY_LIMIT_BYTES } from '../../src/middleware/body';
 import { withErrors } from '../../src/middleware/error';
 import type { LogFields, LogLevel } from '../../src/middleware/log';
 import * as sendModule from '../../src/send';
 import { createSendHandler } from '../../src/send';
 import type { SendHandler, SendOptions } from '../../src/send';
+import type { MessageSummary } from '../../src/types/message';
 import type { Mailbox } from '../../src/types/provider';
+import { accountOf, changeStoredCache, signedIn } from '../helpers/api-world';
+import type { ApiWorld, SignedIn } from '../helpers/api-world';
 import { GRAPH_ERROR_TEXT, graphError } from '../helpers/fake-graph';
 import type { GraphRequest } from '../helpers/fake-graph';
+import { refusal } from '../helpers/fake-microsoft';
 import { createGraphWorld } from '../helpers/graph-world';
 import type { GraphWorld } from '../helpers/graph-world';
+import { openSealedTokenCache, sealTokenCache } from '../helpers/sealed-token-cache';
 import { throughTheWaits } from '../helpers/sync-world';
 
 // The logic behind POST /api/v1/messages (CONTRACT.md 4.3). The handler is called with a
 // web-standard Request, as its function file will call it (8.5), and for the account that the
-// JWT check has let through (3.2): that check is not built yet, so a test names the account.
+// JWT check has let through (3.2): that check is no part of this logic, so a test names the
+// account.
 // Microsoft is faked at the HTTP boundary (2.2): the engine's token layer, its Graph mailbox
 // and the real Graph client run, and only `fetch` is replaced.
+//
+// Some tests need what stands around this logic at the endpoint: the JWT check, and the stores,
+// which a send has to leave alone. They call the handler that a function file exports (8.5),
+// for a user who has signed in. The name of their group says so, or the comment above the test.
 
 const ENDPOINT = 'https://engine.example.com/api/v1/messages';
 const SEND_MAIL = 'https://graph.microsoft.com/v1.0/me/sendMail';
@@ -138,6 +150,16 @@ async function expectRefused(
   expect(world.logged).toEqual([]);
 }
 
+// --- The endpoint as a function file exports it (8.5), for a user who has signed in -------------
+
+/** The send of the example in 4.3, as the UI calls it with the user's JWT. */
+const sendLunch = ({ world, jwt }: Pick<SignedIn, 'world' | 'jwt'>): Promise<Response> =>
+  world.call(world.handlers.messages, 'POST', '/api/v1/messages', { jwt, body: LUNCH });
+
+/** The requests that asked Graph to send a message. The sign-in has asked Graph for much else. */
+const sendsAtGraph = (world: ApiWorld): GraphRequest[] =>
+  world.graph.requests.filter((request) => request.url === SEND_MAIL);
+
 describe('a message that is sent (4.3)', () => {
   test('a valid request becomes the one request of 4.3 to Graph, and is answered 202 (T4.1)', async () => {
     const world = await createSendWorld();
@@ -206,6 +228,24 @@ describe('a message that is sent (4.3)', () => {
     });
   });
 
+  // Only one of the two lists names somebody here. Who is in blind copy may not get into the open
+  // copies, and may not be lost either.
+  test.each(['ccRecipients', 'bccRecipients'])(
+    'everybody in %s gets the message under the name that was given, also when the other list names nobody',
+    async (name) => {
+      const world = await createSendWorld();
+      const people = [{ address: 'kim@example.com', name: 'Kim Rivera' }, { address: 'lee@example.org' }];
+
+      const response = await world.post({ ...LUNCH, [name]: people });
+
+      expect(response.status).toBe(202);
+      expect(messageAtGraph(world)).toEqual({
+        ...LUNCH_AT_GRAPH.message,
+        [name]: people.map((person) => ({ emailAddress: person })),
+      });
+    },
+  );
+
   test('a recipient whose name is null, as a stored message gives one, is sent without a name', async () => {
     const world = await createSendWorld();
 
@@ -249,6 +289,39 @@ describe('a message that is sent (4.3)', () => {
 
     expect(response.status).toBe(202);
     expect(messageAtGraph(world)).toMatchObject({ body: { contentType: 'html', content } });
+  });
+
+  // The engine checks a message and changes nothing in it. What may look like a slip is the
+  // user's: white space at an end, or a person who is named twice.
+  test.each<[string, Record<string, unknown>]>([
+    ['white space at the ends of each text', {
+      subject: ' Lunch on Friday? ',
+      body: { contentType: 'text', content: '\n  Are you free at 12:30?\n\n-- \nAlex\n' },
+      toRecipients: [{ address: 'sam@example.com', name: ' Sam Rivera ' }],
+    }],
+    ['text that looks like HTML', { body: { contentType: 'text', content: 'If a <b> tag is meant as text \u{1f389}' } }],
+    ['HTML without a tag', { body: { contentType: 'html', content: 'Fish &amp; chips' } }],
+    ['a person who is named twice', {
+      toRecipients: [{ address: 'sam@example.com' }, { address: 'sam@example.com', name: 'Sam' }],
+      ccRecipients: [{ address: 'sam@example.com' }],
+      bccRecipients: [{ address: 'sam@example.com' }, { address: 'kim@example.com' }],
+    }],
+  ])('is sent as it was given: %s', async (_what, change) => {
+    const world = await createSendWorld();
+    const message = { ...LUNCH, ...change };
+    const atGraph = (recipients: unknown): unknown[] =>
+      (recipients as unknown[]).map((recipient) => ({ emailAddress: recipient }));
+
+    const response = await world.post(message);
+
+    expect(response.status).toBe(202);
+    expect(messageAtGraph(world)).toEqual({
+      subject: message.subject,
+      body: message.body,
+      toRecipients: atGraph(message.toRecipients),
+      ccRecipients: atGraph(message.ccRecipients),
+      bccRecipients: atGraph(message.bccRecipients),
+    });
   });
 
   test('a message at every limit is sent', async () => {
@@ -323,6 +396,69 @@ describe('a message that is sent (4.3)', () => {
     expect(world.opened).toEqual([first, second, first]);
   });
 
+  // The faked Microsoft issues tokens of small letters, digits and hyphens alone. To the engine a
+  // token is any text that may stand after `Bearer` in a header (RFC 6750, 2.1): capital letters
+  // and . _ ~ + / too, and = at the end.
+  test('the access token goes out to the letter, whatever characters it holds (3.4)', async () => {
+    const { world, jwt, accountId } = await signedIn();
+    const token = 'A.made-up_token~WITH+every/mark==';
+    await changeStoredCache(world, accountId, (cache) => {
+      for (const entry of Object.values(cache.AccessToken)) {
+        entry.secret = token;
+      }
+    });
+    const before = world.graph.requests.length;
+
+    await world.call(world.handlers.messages, 'POST', '/api/v1/messages', { jwt, body: LUNCH });
+
+    expect(world.graph.requests[before]?.headers.authorization).toBe(`Bearer ${token}`);
+  });
+
+  // One instance of a function answers several requests at the same time. Each is a unit of work
+  // of its own, for one account (3.3).
+  test('two accounts that send at the same moment: each message goes out from the account that sent it', async () => {
+    const world = await createSendWorld();
+    const first = world.accountId;
+    const second = await world.signInAs({
+      oid: '00000000-0000-0000-3333-444444444444',
+      email: 'other@example.com',
+    });
+    const [tokenOfFirst, tokenOfSecond] = world.microsoft.issued.map((tokens) => tokens.accessToken);
+    const toSam = { ...LUNCH, subject: 'From the first account' };
+    const toKim = {
+      ...LUNCH,
+      subject: 'From the second account',
+      body: { contentType: 'text', content: 'Dinner?' },
+      toRecipients: [{ address: 'kim@example.com' }],
+    };
+
+    const responses = await Promise.all([world.post(toSam, first), world.post(toKim, second)]);
+
+    expect(responses.map((response) => response.status)).toEqual([202, 202]);
+    const sent = world.graph.requests.map((request) => ({
+      from: request.headers.authorization,
+      message: (request.body as { message: unknown }).message,
+    }));
+    expect(sent).toHaveLength(2);
+    expect(sent).toEqual(
+      expect.arrayContaining([
+        {
+          from: `Bearer ${tokenOfFirst}`,
+          message: { ...LUNCH_AT_GRAPH.message, subject: toSam.subject },
+        },
+        {
+          from: `Bearer ${tokenOfSecond}`,
+          message: {
+            ...LUNCH_AT_GRAPH.message,
+            subject: toKim.subject,
+            body: toKim.body,
+            toRecipients: [{ emailAddress: { address: 'kim@example.com' } }],
+          },
+        },
+      ]),
+    );
+  });
+
   test('keeps nothing: the account’s row is as it was', async () => {
     const world = await createSendWorld();
     const before = world.accounts.rows();
@@ -331,6 +467,42 @@ describe('a message that is sent (4.3)', () => {
 
     // Sent Items is not synced (5.1), and the engine has no other place for a sent message.
     expect(world.accounts.rows()).toEqual(before);
+  });
+
+  // The world of the test above has no mirror. This one calls the endpoint as a function file
+  // exports it, for a user whose mirror holds mail.
+  test('stores nothing: after the 202 every store holds what it held, and the message is in no list', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', { id: 'in-the-inbox', subject: 'Minutes of Monday' });
+      graph.addMessage('archive-id', { id: 'in-archive', subject: 'Invoice of November' });
+    });
+    // The messages of every synced folder (4.2).
+    const listed = async (): Promise<MessageSummary[]> => {
+      const response = await world.call(world.handlers.messages, 'GET', '/api/v1/messages?pageSize=50', { jwt });
+      expect(response.status).toBe(200);
+      const page = (await response.json()) as { data: MessageSummary[]; meta: { nextCursor: string | null } };
+      expect(page.meta.nextCursor).toBeNull();
+      return page.data;
+    };
+    const before = await listed();
+    expect(before.map((message) => message.id).sort()).toEqual(['in-archive', 'in-the-inbox']);
+    // Nothing that the sign-in or the listing started is still at work when the stores are read.
+    await world.settled();
+    const stored = world.stored();
+
+    const response = await sendLunch({ world, jwt });
+    // Whatever a send left to be done after its answer has been done now.
+    await world.settled();
+
+    expect(response.status).toBe(202);
+    expect(world.graph.sent).toHaveLength(1);
+    // The accounts, the sync states, the folders, the messages and the deliveries.
+    expect(world.stored()).toBe(stored);
+    // Outlook keeps the message in Sent Items, which is not synced (D7): VibeMail lists what it
+    // listed before.
+    const after = await listed();
+    expect(after).toEqual(before);
+    expect(after.map((message) => message.subject)).not.toContain(LUNCH.subject);
   });
 });
 
@@ -562,6 +734,35 @@ describe('a request that breaks a rule of 4.3', () => {
     const response = await world.post(body);
 
     await expectRefused(world, response, details);
+  });
+
+  // The cases above hold these rules for toRecipients.
+  test.each(['ccRecipients', 'bccRecipients'])('is held to the same rules in %s', async (name) => {
+    const world = await createSendWorld();
+
+    const response = await world.post({
+      ...LUNCH,
+      [name]: [
+        { address: SAM, type: 'required' },
+        { address: SAM, name: 42 },
+        { address: SAM, name: 'n'.repeat(257) },
+        { address: `${'a'.repeat(309)}@example.com` },
+        { name: 'Sam Rivera' },
+        SAM,
+      ],
+    });
+
+    await expectRefused(world, response, [
+      { path: `${name}[0].type`, message: 'is not a known property' },
+      { path: `${name}[1].name`, message: 'must be a string' },
+      { path: `${name}[2].name`, message: 'must be at most 256 characters' },
+      { path: `${name}[3].address`, message: 'must be at most 320 characters' },
+      { path: `${name}[4].address`, message: 'is required' },
+      { path: `${name}[5]`, message: 'must be an object' },
+    ]);
+    await expectRefused(world, await world.post({ ...LUNCH, [name]: null }), [
+      { path: name, message: 'must be an array' },
+    ]);
   });
 
   test('is refused when it names 501 recipients in all, and none of them is looked at', async () => {
@@ -885,6 +1086,17 @@ describe('a body that cannot be taken (3.1, 3.5)', () => {
     expect(world.graph.requests).toEqual([]);
   });
 
+  test('is measured in bytes: 750,000 letters of two bytes each are over 1 MB', async () => {
+    const world = await createSendWorld();
+    const message = { ...LUNCH, body: { contentType: 'text', content: '\u00e9'.repeat(750_000) } };
+
+    const response = await world.post(message);
+
+    expect(response.status).toBe(413);
+    expect(await envelope(response)).toMatchObject({ error: { code: 'PAYLOAD_TOO_LARGE' } });
+    expect(world.graph.requests).toEqual([]);
+  });
+
   test('is sent when it is as large as the limit allows', async () => {
     const world = await createSendWorld();
     const empty = JSON.stringify({ ...LUNCH, body: { contentType: 'text', content: '' } });
@@ -1092,6 +1304,231 @@ describe('the sign-in of the account (3.3)', () => {
     expect(await envelope(response)).toMatchObject({ error: { code: 'REAUTH_REQUIRED' } });
     expect(world.graph.sent).toEqual([]);
     expect(world.accounts.rows()[0].status).toBe('reauth_required');
+  });
+});
+
+// What a refresh of the tokens can end in (3.3), at the endpoint as a function file exports it:
+// the JWT check, the stores and the logic above together. In each test Graph refuses the tokens
+// it has issued so far, so the message cannot be sent without new ones from Microsoft.
+describe('at the endpoint, an account whose grant has ended (3.3)', () => {
+  type Arrange = (world: ApiWorld, accountId: string) => void | Promise<void>;
+
+  test.each<[string, Arrange]>([
+    [
+      'Microsoft answers interaction_required',
+      (world) =>
+        world.microsoft.answerNext(
+          400,
+          refusal('interaction_required', 50076, 'You must use multi-factor authentication.'),
+        ),
+    ],
+    [
+      'the stored cache holds no account',
+      (world, accountId) =>
+        changeStoredCache(world, accountId, (cache) => {
+          cache.Account = {};
+        }),
+    ],
+    [
+      'the stored cache holds no refresh token',
+      (world, accountId) =>
+        changeStoredCache(world, accountId, (cache) => {
+          cache.RefreshToken = {};
+        }),
+    ],
+  ])('%s: 401 REAUTH_REQUIRED, the account is marked and loses its tokens, and nothing is sent (T6.3)', async (_what, arrange) => {
+    const { world, jwt, accountId } = await signedIn();
+    await arrange(world, accountId);
+    world.graph.refuseTokensIssuedSoFar();
+
+    const response = await sendLunch({ world, jwt });
+
+    expect(response.status).toBe(401);
+    expect(await envelope(response)).toEqual({
+      error: { code: 'REAUTH_REQUIRED', message: expect.any(String), details: [] },
+    });
+    expect(accountOf(world, accountId)).toMatchObject({
+      status: 'reauth_required',
+      token_cache_ciphertext: null,
+    });
+    expect(world.graph.sent).toEqual([]);
+  });
+});
+
+describe('at the endpoint, a token request that fails for another reason (3.3, 3.5)', () => {
+  test.each<[string, (world: ApiWorld) => void]>([
+    [
+      'Microsoft refuses the client with invalid_client',
+      (world) =>
+        world.microsoft.answerNext(401, refusal('invalid_client', 7000215, 'Invalid client secret provided.')),
+    ],
+    [
+      'Microsoft answers 503',
+      (world) =>
+        world.microsoft.answerNext(
+          503,
+          refusal('temporarily_unavailable', 90033, 'A transient error has occurred.'),
+        ),
+    ],
+    ['Microsoft cannot be reached', (world) => world.microsoft.failNext(new TypeError('fetch failed'))],
+    [
+      'Microsoft answers with a page, which is no token response',
+      (world) => world.microsoft.answerNext(200, '<html>Sign in to your account</html>'),
+    ],
+    ['Microsoft answers with JSON that holds no token', (world) => world.microsoft.answerNext(200, {})],
+  ])('%s: 502 PROVIDER_UNAVAILABLE, the account stays as it was, and nothing is sent (T6.5)', async (_what, arrange) => {
+    const { world, jwt, accountId } = await signedIn();
+    const account = accountOf(world, accountId);
+    const askedOfMicrosoft = world.microsoft.requests.length;
+    world.graph.refuseTokensIssuedSoFar();
+    arrange(world);
+
+    const response = await sendLunch({ world, jwt });
+
+    expect(response.status).toBe(502);
+    expect(await envelope(response)).toEqual({
+      error: { code: 'PROVIDER_UNAVAILABLE', message: expect.any(String), details: [] },
+    });
+    expect(accountOf(world, accountId)).toEqual(account);
+    // Neither the token request nor the send is repeated for a request of the UI (3.4, 4.3):
+    // Microsoft was asked once, and Graph once, with the token that it refused.
+    expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft + 1);
+    expect(sendsAtGraph(world)).toHaveLength(1);
+    expect(world.graph.sent).toEqual([]);
+  });
+
+  // The silence of Graph is a 504 (the test of the 10 seconds above). The silence of Microsoft
+  // is not: 3.5 has PROVIDER_TIMEOUT for Graph alone. Here the outcome of the send is known:
+  // Graph refused the message, and no second request was made.
+  test('Microsoft does not answer within 10 seconds: 502 PROVIDER_UNAVAILABLE, and not 504', async () => {
+    const { world, jwt, accountId } = await signedIn();
+    const account = accountOf(world, accountId);
+    const askedOfMicrosoft = world.microsoft.requests.length;
+    world.graph.refuseTokensIssuedSoFar();
+    world.microsoft.hangNext();
+    jest.useFakeTimers();
+    try {
+      const response = await throughTheWaits(sendLunch({ world, jwt }));
+
+      expect(response.status).toBe(502);
+      expect(await envelope(response)).toMatchObject({ error: { code: 'PROVIDER_UNAVAILABLE', details: [] } });
+      expect(accountOf(world, accountId)).toEqual(account);
+      expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft + 1);
+      expect(sendsAtGraph(world)).toHaveLength(1);
+      expect(world.graph.sent).toEqual([]);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('at the endpoint, a token cache that the engine cannot use (3.3)', () => {
+  const INTERNAL_ERROR = {
+    error: { code: 'INTERNAL_ERROR', message: expect.any(String), details: [] },
+  };
+
+  test.each<[string, (plaintext: string, accountId: string) => string]>([
+    [
+      // As every stored cache is, once ENCRYPTION_KEY has been changed.
+      'was sealed with another key',
+      (plaintext, accountId) => sealTokenCache(plaintext, accountId, randomBytes(32).toString('base64')),
+    ],
+    // The cache as MSAL writes it, which the store never holds as it is (3.3).
+    ['is not sealed', (plaintext) => plaintext],
+  ])('a stored cache that %s is answered 500 INTERNAL_ERROR: the account is left as it was, and nobody is asked', async (_what, spoil) => {
+    const { world, jwt, accountId } = await signedIn();
+    const { token_cache_ciphertext: sealed, granted_scopes: grantedScopes } = accountOf(world, accountId);
+    const plaintext = openSealedTokenCache(sealed ?? '', accountId, world.env.ENCRYPTION_KEY ?? '');
+    await world.accounts.updateAccountTokens(accountId, {
+      tokenCacheCiphertext: spoil(plaintext, accountId),
+      grantedScopes,
+    });
+    const account = accountOf(world, accountId);
+    const askedOfMicrosoft = world.microsoft.requests.length;
+
+    const response = await sendLunch({ world, jwt });
+
+    expect(response.status).toBe(500);
+    expect(await envelope(response)).toEqual(INTERNAL_ERROR);
+    expect(accountOf(world, accountId)).toEqual(account);
+    expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft);
+    expect(sendsAtGraph(world)).toEqual([]);
+  });
+
+  test('a stored cache that cannot be read once the JWT check has passed is answered 500 INTERNAL_ERROR, and the account is left as it was', async () => {
+    let readsThatWork = Number.POSITIVE_INFINITY;
+    const { world, jwt, accountId } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        accounts: {
+          ...stores.accounts,
+          getTokens: async (id) => {
+            if (readsThatWork === 0) {
+              throw new Error('The store could not be read.');
+            }
+            readsThatWork -= 1;
+            return stores.accounts.getTokens(id);
+          },
+        },
+      }),
+    });
+    const account = accountOf(world, accountId);
+    // The JWT check reads the account (3.2), and that read works. The next one is the token
+    // layer's, for the stored cache.
+    readsThatWork = 1;
+
+    const response = await sendLunch({ world, jwt });
+
+    expect(response.status).toBe(500);
+    expect(await envelope(response)).toEqual(INTERNAL_ERROR);
+    // The failure that was answered is the one of the read after the JWT check.
+    expect(world.logged).toEqual([
+      {
+        level: 'error',
+        event: 'request-failed',
+        fields: { failure: 'Error', message: 'The store could not be read.' },
+      },
+    ]);
+    expect(accountOf(world, accountId)).toEqual(account);
+    expect(sendsAtGraph(world)).toEqual([]);
+  });
+
+  test('new tokens that cannot be saved are answered 500 INTERNAL_ERROR: the account is left as it was, and nothing is sent with them (T1.4)', async () => {
+    let savesFail = false;
+    const { world, jwt, accountId } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        accounts: {
+          ...stores.accounts,
+          updateAccountTokens: async (id, tokens) => {
+            if (savesFail) {
+              throw new Error('The store could not be written.');
+            }
+            return stores.accounts.updateAccountTokens(id, tokens);
+          },
+        },
+      }),
+    });
+    const account = accountOf(world, accountId);
+    const issuedBefore = world.microsoft.issued.length;
+    world.graph.refuseTokensIssuedSoFar();
+    savesFail = true;
+
+    const response = await sendLunch({ world, jwt });
+
+    expect(response.status).toBe(500);
+    expect(await envelope(response)).toEqual(INTERNAL_ERROR);
+    // Microsoft issued new tokens, and the store does not hold them.
+    expect(world.microsoft.issued).toHaveLength(issuedBefore + 1);
+    expect(accountOf(world, accountId)).toEqual(account);
+    // Graph was asked to send once, with the token that it refused. The request that would have
+    // carried the new token was not made.
+    expect(sendsAtGraph(world)).toHaveLength(1);
+    expect(world.graph.requests.map((request) => request.headers.authorization)).not.toContain(
+      `Bearer ${world.microsoft.issued[issuedBefore].accessToken}`,
+    );
+    expect(world.graph.sent).toEqual([]);
   });
 });
 

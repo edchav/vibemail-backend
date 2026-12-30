@@ -171,10 +171,14 @@ describe('the in-memory mirror', () => {
 
     await mirror.messages.upsert(accountId, [
       storeTestMessage('message-1', {
+        // Two people, so that the row shows which of the two columns holds which.
+        from: { name: 'Sam Rivera', address: 'sam@example.com' },
+        sender: { name: 'An Assistant', address: 'assistant@example.com' },
         ccRecipients: [{ name: null, address: 'copy@example.com' }],
         bccRecipients: [{ name: 'Hidden', address: 'hidden@example.com' }],
         replyTo: [{ name: 'Replies', address: 'replies@example.com' }],
-        isRead: true,
+        // One of the two is true, so that the row shows which of the two columns holds which.
+        isRead: false,
         hasAttachments: true,
         importance: 'high',
         inferenceClassification: 'other',
@@ -196,7 +200,7 @@ describe('the in-memory mirror', () => {
         body_content_type: 'html',
         body_content: '<p>Hello</p>',
         from_recipient: { name: 'Sam Rivera', address: 'sam@example.com' },
-        sender: { name: 'Sam Rivera', address: 'sam@example.com' },
+        sender: { name: 'An Assistant', address: 'assistant@example.com' },
         to_recipients: [{ name: 'Some One', address: 'someone@example.com' }],
         cc_recipients: [{ name: null, address: 'copy@example.com' }],
         bcc_recipients: [{ name: 'Hidden', address: 'hidden@example.com' }],
@@ -204,7 +208,7 @@ describe('the in-memory mirror', () => {
         received_date_time: '2026-12-20T08:00:00Z',
         sent_date_time: '2026-12-20T07:59:58Z',
         last_modified_date_time: '2026-12-20T08:00:01Z',
-        is_read: true,
+        is_read: false,
         has_attachments: true,
         importance: 'high',
         inference_classification: 'other',

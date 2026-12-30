@@ -12,6 +12,7 @@
     "db:types": "supabase gen types typescript --remote > src/types/database.ts",
     "build": "npx tsc",
     "test": "jest --runInBand",
+    "test:db": "jest --runInBand --config jest.db.config.js",
     "dev": "ts-node src/index.ts"
   },
   "repository": {

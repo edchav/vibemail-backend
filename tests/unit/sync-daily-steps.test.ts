@@ -833,6 +833,27 @@ describe('step 2 of the daily run: folders and gaps (5.13)', () => {
     expect(look.state().catch_up_requested_at).not.toBeNull();
   });
 
+  it('counts as failed when the renewal of step 1 failed, although the catch-up then renews the subscription and completes', async () => {
+    const { graph } = world;
+    let refusals = 1;
+    graph.intercept((request) => {
+      if (isRenewal(request) && refusals > 0) {
+        refusals -= 1;
+        return refused;
+      }
+      return undefined;
+    });
+    await requestCatchUp(world);
+
+    const result = await world.sync().runDailySteps();
+
+    // Any step that failed counts (5.13), also when a later one has made it good.
+    expect(failuresOf(result)).toEqual([
+      { step: 'subscription', folderId: null, error: expect.any(ProviderError) },
+    ]);
+    expect(look.state().catch_up_requested_at).toBeNull();
+  });
+
   it('leaves a catch-up that other work is running to that work, and does not fail over it', async () => {
     const { graph, mirror, accountId } = world;
     const id = storedSubscription(look);
@@ -970,6 +991,67 @@ describe('a store that fails during the daily steps (5.13)', () => {
 
     expect(failure).toEqual(new Error(NO_ANSWER));
     expect(world.graph.requests).toHaveLength(before);
+  });
+
+  it.each<[string, (options: SyncOptions, treeIsStored: () => boolean) => Partial<SyncOptions>]>([
+    [
+      'the folders cannot be read again',
+      ({ folders }, treeIsStored) => ({
+        folders: {
+          ...folders,
+          list: async (accountId) => {
+            if (treeIsStored()) {
+              throw new Error(NO_ANSWER);
+            }
+            return folders.list(accountId);
+          },
+        },
+      }),
+    ],
+    [
+      'the catch-up for it cannot be requested',
+      ({ syncStates }) => ({
+        syncStates: {
+          ...syncStates,
+          requestCatchUp: async () => {
+            throw new Error(NO_ANSWER);
+          },
+        },
+      }),
+    ],
+  ])('does not count as done when a new folder waits and %s (5.5, step 5)', async (_what, change) => {
+    world.graph.addFolder({ id: 'travel', displayName: 'Travel' });
+    const sync = syncWith(world, (options) => ({
+      ...options,
+      ...change(options, () => look.folders().includes('travel')),
+    }));
+
+    const result = await sync.runDailySteps();
+
+    expect(look.folder('travel')).toMatchObject({ synced: true, initial_synced_at: null });
+    expect(failuresOf(result)).toContainEqual(
+      expect.objectContaining({ error: new Error(NO_ANSWER) }),
+    );
+  });
+
+  it('fails when the store does not take the expiry of a renewal: step 1 is not done without it', async () => {
+    const sync = syncWith(world, (options) => ({
+      ...options,
+      syncStates: {
+        ...options.syncStates,
+        storeSubscriptionExpiry: async () => {
+          throw new Error(NO_ANSWER);
+        },
+      },
+    }));
+
+    const result = await sync.runDailySteps();
+
+    expect(failuresOf(result)).toContainEqual({
+      step: 'subscription',
+      folderId: null,
+      error: new Error(NO_ANSWER),
+    });
   });
 
   it('keeps the failure of step 1 when the store fails in step 2', async () => {

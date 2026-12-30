@@ -1,10 +1,23 @@
+import { randomBytes } from 'node:crypto';
+
 import type { MessageRow } from '../../src/db/messages';
 import type { MessageSummary } from '../../src/types/message';
-import { addAccount, ENGINE_ORIGIN, fillMirror, signedIn, watched } from '../helpers/api-world';
+import {
+  accountOf,
+  addAccount,
+  changeStoredCache,
+  ENGINE_ORIGIN,
+  fillMirror,
+  signedIn,
+  watched,
+  watchedTokenCache,
+} from '../helpers/api-world';
 import type { ApiWorld } from '../helpers/api-world';
 import { GRAPH_ERROR_TEXT, graphError } from '../helpers/fake-graph';
 import type { GraphRequest, Interception } from '../helpers/fake-graph';
+import { refusal } from '../helpers/fake-microsoft';
 import { storeTestFolder, storeTestMessage } from '../helpers/mirror-store-suite';
+import { openSealedTokenCache, sealTokenCache } from '../helpers/sealed-token-cache';
 import { throughTheWaits } from '../helpers/sync-world';
 
 // Mark as read (CONTRACT.md 4.4): `PATCH /api/v1/messages/{id}`. It sets the read state of one
@@ -108,6 +121,33 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
     expect(patches(world)[0].body).toEqual({ isRead: false });
     expect(world.graph.message(ID).isRead).toBe(false);
     expect(rowOf(world)?.is_read).toBe(false);
+  });
+
+  // The two tests above mark a message in the Inbox and one in Archive. Every other synced
+  // folder is one that the user created, at any depth (5.1).
+  test.each([
+    ['a top-level folder that the user created', 'projects'],
+    ['a folder that the user created two levels below the Inbox', 'acme'],
+  ])('marks a message in %s, as in any synced folder (5.1)', async (_where, folderId) => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addFolder({ id: 'projects', displayName: 'Projects' });
+      graph.addFolder({ id: 'clients', displayName: 'Clients', parentFolderId: 'inbox-id' });
+      graph.addFolder({ id: 'acme', displayName: 'Acme', parentFolderId: 'clients' });
+      graph.addMessage(folderId, { id: ID, isRead: false });
+    });
+    expect(rowOf(world)).toMatchObject({ parent_folder_id: folderId, is_read: false });
+
+    const response = await mark(world, jwt, ID, { isRead: true });
+
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as Marked).data).toMatchObject({
+      id: ID,
+      parentFolderId: folderId,
+      isRead: true,
+    });
+    expect(patches(world)).toHaveLength(1);
+    expect(world.graph.message(ID).isRead).toBe(true);
+    expect(rowOf(world)).toMatchObject({ parent_folder_id: folderId, is_read: true });
   });
 
   test('is idempotent: a read message is marked read again', async () => {
@@ -365,9 +405,12 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
       ['403 (T6.4)', 403, 'ErrorAccessDenied', 403, 'PROVIDER_FORBIDDEN'],
       ['404 with MailboxNotEnabledForRESTAPI', 404, 'MailboxNotEnabledForRESTAPI', 403, 'MAILBOX_NOT_AVAILABLE'],
       ['404 with MailboxNotSupportedForRESTAPI', 404, 'MailboxNotSupportedForRESTAPI', 403, 'MAILBOX_NOT_AVAILABLE'],
+      // The table of 4.4 leaves this status out. The table of 3.4 has it, and decides.
+      ['413', 413, 'RequestEntityTooLarge', 413, 'PAYLOAD_TOO_LARGE'],
       ['429', 429, 'ApplicationThrottled', 429, 'RATE_LIMITED'],
       ['500', 500, 'InternalServerError', 502, 'PROVIDER_UNAVAILABLE'],
       ['503', 503, 'ServiceUnavailable', 502, 'PROVIDER_UNAVAILABLE'],
+      ['409, a status that the table of 3.4 does not list', 409, 'ErrorIrresolvableConflict', 502, 'PROVIDER_UNAVAILABLE'],
     ];
 
     test.each(cases)('Graph answers %s', async (_what, graphStatus, graphCode, status, code) => {
@@ -384,6 +427,26 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
       expect(text).not.toContain(GRAPH_ERROR_TEXT);
       expect(text).not.toContain(graphCode);
       // A call from the UI is not repeated (3.4), and the mirror shows what Outlook has.
+      expect(patches(world)).toHaveLength(1);
+      expect({ ...rowOf(world) }).toEqual(before);
+    });
+
+    // Graph documents `200` with the message (4.4). An answer that brings no message, or one
+    // whose read state cannot be read, does not say which state Outlook holds now: it is an
+    // answer that the contract does not cover (3.5), and the row is not written from it.
+    test.each<[string, number, unknown]>([
+      ['204, and so no message', 204, undefined],
+      ['200 with a page that is no JSON', 200, '<html>Fine</html>'],
+      ['200 with a message that has no read state', 200, { id: ID }],
+    ])('Graph answers %s: 502 PROVIDER_UNAVAILABLE', async (_what, graphStatus, body) => {
+      const { world, jwt } = await withTheLunch();
+      const before = { ...rowOf(world) };
+      world.graph.answerNext(graphStatus, body);
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(502);
+      expect((await failureOf(response)).error).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', details: [] });
       expect(patches(world)).toHaveLength(1);
       expect({ ...rowOf(world) }).toEqual(before);
     });
@@ -470,6 +533,244 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
       expect(next.status).toBe(401);
       expect((await failureOf(next)).error.code).toBe('REAUTH_REQUIRED');
       expect(world.graph.requests).toHaveLength(sent);
+    });
+  });
+
+  // What a refresh of the tokens can end in (3.3), seen from the endpoint. In each test Graph
+  // refuses the tokens it has issued so far, so the message cannot be marked without new ones
+  // from Microsoft.
+  describe('an account whose grant has ended (3.3)', () => {
+    type Arrange = (world: ApiWorld, accountId: string) => void | Promise<void>;
+
+    test.each<[string, Arrange]>([
+      ['Microsoft refuses the refresh token with invalid_grant', (world) => world.microsoft.revokeGrant()],
+      [
+        'Microsoft answers interaction_required',
+        (world) =>
+          world.microsoft.answerNext(
+            400,
+            refusal('interaction_required', 50076, 'You must use multi-factor authentication.'),
+          ),
+      ],
+      [
+        'the stored cache holds no account',
+        (world, accountId) =>
+          changeStoredCache(world, accountId, (cache) => {
+            cache.Account = {};
+          }),
+      ],
+      [
+        'the stored cache holds no refresh token',
+        (world, accountId) =>
+          changeStoredCache(world, accountId, (cache) => {
+            cache.RefreshToken = {};
+          }),
+      ],
+    ])('%s: 401 REAUTH_REQUIRED, and the account is marked and loses its tokens (T6.3)', async (_what, arrange) => {
+      const { world, jwt, accountId } = await withTheLunch();
+      const row = { ...rowOf(world) };
+      await arrange(world, accountId);
+      world.graph.refuseTokensIssuedSoFar();
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(401);
+      expect((await failureOf(response)).error).toMatchObject({ code: 'REAUTH_REQUIRED', details: [] });
+      expect(accountOf(world, accountId)).toMatchObject({
+        status: 'reauth_required',
+        token_cache_ciphertext: null,
+      });
+      // The message was marked nowhere: not in Outlook, and not in the mirror.
+      expect(world.graph.message(ID).isRead).toBe(false);
+      expect({ ...rowOf(world) }).toEqual(row);
+    });
+  });
+
+  describe('a token request that fails for another reason (3.3, 3.5)', () => {
+    test.each<[string, (world: ApiWorld) => void]>([
+      [
+        'Microsoft refuses the client with invalid_client',
+        (world) =>
+          world.microsoft.answerNext(401, refusal('invalid_client', 7000215, 'Invalid client secret provided.')),
+      ],
+      [
+        'Microsoft answers 503',
+        (world) =>
+          world.microsoft.answerNext(
+            503,
+            refusal('temporarily_unavailable', 90033, 'A transient error has occurred.'),
+          ),
+      ],
+      ['Microsoft cannot be reached', (world) => world.microsoft.failNext(new TypeError('fetch failed'))],
+      [
+        'Microsoft answers with a page, which is no token response',
+        (world) => world.microsoft.answerNext(200, '<html>Sign in to your account</html>'),
+      ],
+      [
+        'Microsoft answers with JSON that holds no token',
+        (world) => world.microsoft.answerNext(200, {}),
+      ],
+    ])('%s: 502 PROVIDER_UNAVAILABLE, and the account and the row stay as they were (T6.5)', async (_what, arrange) => {
+      const { world, jwt, accountId } = await withTheLunch();
+      const account = accountOf(world, accountId);
+      const row = { ...rowOf(world) };
+      const askedOfMicrosoft = world.microsoft.requests.length;
+      world.graph.refuseTokensIssuedSoFar();
+      arrange(world);
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(502);
+      expect((await failureOf(response)).error).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', details: [] });
+      expect(accountOf(world, accountId)).toEqual(account);
+      expect({ ...rowOf(world) }).toEqual(row);
+      // A call from the UI is not repeated (3.4): Microsoft was asked once, and Graph was asked
+      // once, with the token that it refused.
+      expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft + 1);
+      expect(patches(world)).toHaveLength(1);
+      expect(world.graph.message(ID).isRead).toBe(false);
+    });
+
+    // The silence of Graph is a 504 (the test of the 10 seconds above). The silence of Microsoft
+    // is not: 3.5 has PROVIDER_TIMEOUT for Graph alone.
+    test('Microsoft does not answer within 10 seconds: 502 PROVIDER_UNAVAILABLE, and not 504', async () => {
+      const { world, jwt, accountId } = await withTheLunch();
+      const account = accountOf(world, accountId);
+      const row = { ...rowOf(world) };
+      const askedOfMicrosoft = world.microsoft.requests.length;
+      world.graph.refuseTokensIssuedSoFar();
+      world.microsoft.hangNext();
+      jest.useFakeTimers();
+      try {
+        const response = await throughTheWaits(mark(world, jwt, ID, { isRead: true }));
+
+        expect(response.status).toBe(502);
+        expect((await failureOf(response)).error).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', details: [] });
+        expect(accountOf(world, accountId)).toEqual(account);
+        expect({ ...rowOf(world) }).toEqual(row);
+        expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft + 1);
+        expect(patches(world)).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('a token cache that the engine cannot use is 500 INTERNAL_ERROR (3.3)', () => {
+    const INTERNAL_ERROR = {
+      code: 'INTERNAL_ERROR',
+      message: 'The engine could not handle the request.',
+      details: [],
+    };
+
+    test.each<[string, (plaintext: string, accountId: string) => string]>([
+      [
+        // As every stored cache is, once ENCRYPTION_KEY has been changed.
+        'was sealed with another key',
+        (plaintext, accountId) => sealTokenCache(plaintext, accountId, randomBytes(32).toString('base64')),
+      ],
+      // The cache as MSAL writes it, which the store never holds as it is (3.3).
+      ['is not sealed', (plaintext) => plaintext],
+    ])('a stored cache that %s: the account is left as it was, and nobody is asked', async (_what, spoil) => {
+      const { world, jwt, accountId } = await withTheLunch();
+      const { token_cache_ciphertext: sealed, granted_scopes: grantedScopes } = accountOf(world, accountId);
+      const plaintext = openSealedTokenCache(sealed ?? '', accountId, world.env.ENCRYPTION_KEY ?? '');
+      await world.accounts.updateAccountTokens(accountId, {
+        tokenCacheCiphertext: spoil(plaintext, accountId),
+        grantedScopes,
+      });
+      const account = accountOf(world, accountId);
+      const row = { ...rowOf(world) };
+      const askedOfMicrosoft = world.microsoft.requests.length;
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(500);
+      expect((await failureOf(response)).error).toEqual(INTERNAL_ERROR);
+      expect(accountOf(world, accountId)).toEqual(account);
+      expect(patches(world)).toEqual([]);
+      expect(world.microsoft.requests).toHaveLength(askedOfMicrosoft);
+      expect({ ...rowOf(world) }).toEqual(row);
+    });
+
+    test('a stored cache that cannot be read once the JWT check has passed: the account is left as it was', async () => {
+      let readsThatWork = Number.POSITIVE_INFINITY;
+      const { world, jwt, accountId } = await withTheLunch({
+        stores: (stores) => ({
+          ...stores,
+          accounts: {
+            ...stores.accounts,
+            getTokens: async (id) => {
+              if (readsThatWork === 0) {
+                throw new Error('The store could not be read.');
+              }
+              readsThatWork -= 1;
+              return stores.accounts.getTokens(id);
+            },
+          },
+        }),
+      });
+      const account = accountOf(world, accountId);
+      const row = { ...rowOf(world) };
+      // The JWT check reads the account (3.2), and that read works. The next one is the token
+      // layer's, for the stored cache.
+      readsThatWork = 1;
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(500);
+      expect((await failureOf(response)).error).toEqual(INTERNAL_ERROR);
+      // The failure that was answered is the one of the read after the JWT check.
+      expect(world.logged).toEqual([
+        {
+          level: 'error',
+          event: 'request-failed',
+          fields: { failure: 'Error', message: 'The store could not be read.' },
+        },
+      ]);
+      expect(accountOf(world, accountId)).toEqual(account);
+      expect(patches(world)).toEqual([]);
+      expect({ ...rowOf(world) }).toEqual(row);
+    });
+
+    test('new tokens that cannot be saved: the account is left as it was, and Graph is not asked with them (T1.4)', async () => {
+      let savesFail = false;
+      const { world, jwt, accountId } = await withTheLunch({
+        stores: (stores) => ({
+          ...stores,
+          accounts: {
+            ...stores.accounts,
+            updateAccountTokens: async (id, tokens) => {
+              if (savesFail) {
+                throw new Error('The store could not be written.');
+              }
+              return stores.accounts.updateAccountTokens(id, tokens);
+            },
+          },
+        }),
+      });
+      const account = accountOf(world, accountId);
+      const row = { ...rowOf(world) };
+      const issuedBefore = world.microsoft.issued.length;
+      world.graph.refuseTokensIssuedSoFar();
+      savesFail = true;
+
+      const response = await mark(world, jwt, ID, { isRead: true });
+
+      expect(response.status).toBe(500);
+      expect((await failureOf(response)).error).toEqual(INTERNAL_ERROR);
+      // Microsoft issued new tokens, and the store does not hold them.
+      expect(world.microsoft.issued).toHaveLength(issuedBefore + 1);
+      expect(accountOf(world, accountId)).toEqual(account);
+      // Graph was asked once, with the token that it refused. The request that would have
+      // carried the new token was not sent.
+      expect(patches(world)).toHaveLength(1);
+      expect(world.graph.requests.map((request) => request.headers.authorization)).not.toContain(
+        `Bearer ${world.microsoft.issued[issuedBefore].accessToken}`,
+      );
+      expect(world.graph.message(ID).isRead).toBe(false);
+      expect({ ...rowOf(world) }).toEqual(row);
     });
   });
 
@@ -607,6 +908,61 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
     ]);
   });
 
+  // A request from the UI is one unit of work (3.3): its MSAL object opens the stored cache
+  // once, and no MSAL object is kept for the request that follows.
+  test('opens the stored token cache once for a request, and once more for the next: each is a unit of work of its own (3.3)', async () => {
+    const opened: string[] = [];
+    const { world, jwt, accountId } = await withTheLunch({ stores: watchedTokenCache(opened) });
+    opened.length = 0;
+
+    const first = await mark(world, jwt, ID, { isRead: true });
+
+    expect(first.status).toBe(200);
+    expect(opened).toEqual([accountId]);
+
+    const second = await mark(world, jwt, ID, { isRead: false });
+
+    // The second request reached Graph with tokens that it had opened itself.
+    expect(second.status).toBe(200);
+    expect(patches(world)).toHaveLength(2);
+    expect(opened).toEqual([accountId, accountId]);
+  });
+
+  // The engine makes a mailbox for a send and for the work after a delivery as well. None is kept
+  // for the next one (3.3): when the grant has ended and the user has signed in again, it would go
+  // on with the tokens that Microsoft refuses.
+  test('after a new sign-in a send and a delivery work with the tokens of that sign-in', async () => {
+    const { world, jwt } = await withTheLunch();
+    const send = (): Promise<Response> =>
+      world.call(world.handlers.messages, 'POST', MESSAGES, {
+        jwt,
+        body: {
+          subject: 'Dinner?',
+          body: { contentType: 'text', content: 'At eight.' },
+          toRecipients: [{ address: 'kim@example.com' }],
+        },
+      });
+    const deliver = async (id: string): Promise<MessageRow | undefined> => {
+      world.graph.addMessage('inbox-id', { id });
+      await world.call(world.handlers.webhook, 'POST', '/webhook/graph', {
+        body: { value: [world.graph.notification(id, 'created')] },
+      });
+      await world.settled();
+      return rowOf(world, id);
+    };
+    expect((await send()).status).toBe(202);
+    expect(await deliver('before')).toBeDefined();
+    world.microsoft.revokeGrant();
+    world.graph.refuseTokensIssuedSoFar();
+    expect((await send()).status).toBe(401);
+
+    await world.signIn();
+    await world.settled();
+
+    expect((await send()).status).toBe(202);
+    expect(await deliver('after')).toBeDefined();
+  });
+
   test('a store that fails is answered 500 INTERNAL_ERROR, and Graph is not asked', async () => {
     const { world, jwt } = await withTheLunch({
       stores: (stores) => ({
@@ -629,6 +985,123 @@ describe('PATCH /api/v1/messages/{id} (4.4)', () => {
       details: [],
     });
     expect(patches(world)).toEqual([]);
+  });
+
+  // The UI need not wait for one answer before it asks for the next change, and one instance of a
+  // function can serve both.
+  test('two messages that are marked at the same moment each get the state that was asked for them', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', { id: 'to-read', isRead: false });
+      graph.addMessage('inbox-id', { id: 'to-unread', isRead: true });
+    });
+
+    const responses = await Promise.all([
+      mark(world, jwt, 'to-read', { isRead: true }),
+      mark(world, jwt, 'to-unread', { isRead: false }),
+    ]);
+
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    const [read, unread] = await Promise.all(
+      responses.map(async (response) => ((await response.json()) as Marked).data),
+    );
+    expect(read).toMatchObject({ id: 'to-read', isRead: true });
+    expect(unread).toMatchObject({ id: 'to-unread', isRead: false });
+    expect(world.graph.message('to-read').isRead).toBe(true);
+    expect(world.graph.message('to-unread').isRead).toBe(false);
+    expect(rowOf(world, 'to-read')?.is_read).toBe(true);
+    expect(rowOf(world, 'to-unread')?.is_read).toBe(false);
+  });
+
+  // The two writes that follow Graph's answer (4.4). Outlook has done by then what it was asked,
+  // or has said that the message is gone. "A store failure" is INTERNAL_ERROR (3.5), here too.
+  test('a store that fails at the new read state is answered 500 INTERNAL_ERROR, and the log says why', async () => {
+    const { world, jwt } = await withTheLunch({
+      stores: (stores) => ({
+        ...stores,
+        messages: {
+          ...stores.messages,
+          setRead: async () => {
+            throw new Error('The store could not be written.');
+          },
+        },
+      }),
+    });
+
+    const response = await mark(world, jwt, ID, { isRead: true });
+
+    expect(response.status).toBe(500);
+    expect((await failureOf(response)).error).toEqual({
+      code: 'INTERNAL_ERROR',
+      message: expect.any(String),
+      details: [],
+    });
+    expect(patches(world)).toHaveLength(1);
+    expect(world.logged).toEqual([
+      {
+        level: 'error',
+        event: 'request-failed',
+        fields: { failure: 'Error', message: 'The store could not be written.' },
+      },
+    ]);
+  });
+
+  // The contract does not say whether the row goes before the answer or in work that `waitUntil`
+  // keeps alive after it. In both cases somebody has to learn that it could not be removed.
+  test('a store that fails at the removal of a message that Outlook no longer has is in the log', async () => {
+    const { world, jwt } = await withTheLunch({
+      stores: (stores) => ({
+        ...stores,
+        messages: {
+          ...stores.messages,
+          remove: async () => {
+            throw new Error('The row could not be removed.');
+          },
+        },
+      }),
+    });
+    world.graph.removeMessage(ID);
+
+    await mark(world, jwt, ID, { isRead: true });
+    await world.settled();
+
+    expect(world.logged).toEqual([
+      {
+        level: 'error',
+        event: expect.any(String),
+        fields: expect.objectContaining({ message: 'The row could not be removed.' }),
+      },
+    ]);
+  });
+
+  // The store in memory has done its work before anybody waits for it. A database takes a moment,
+  // and what a function has not waited for by its answer, and has not given to `waitUntil`, may
+  // never be done (8.5).
+  test('a message that is gone from Outlook has left the mirror when the work of the request is over', async () => {
+    const { world, jwt } = await withTheLunch({
+      stores: (stores) => ({
+        ...stores,
+        messages: {
+          ...stores.messages,
+          remove: async (accountId, messageId, requestedAt) => {
+            // Turns of the event loop and no time: far more than an answer needs to be made and read.
+            for (let turn = 0; turn < 50; turn += 1) {
+              await new Promise<void>((resolve) => {
+                setImmediate(resolve);
+              });
+            }
+            await stores.messages.remove(accountId, messageId, requestedAt);
+          },
+        },
+      }),
+    });
+    world.graph.removeMessage(ID);
+
+    const response = await mark(world, jwt, ID, { isRead: true });
+    await world.settled();
+
+    expect(rowOf(world)).toBeUndefined();
+    expect(response.status).toBe(404);
+    expect((await failureOf(response)).error.code).toBe('MESSAGE_NOT_FOUND');
   });
 
   test('without a JWT the answer is 401 UNAUTHENTICATED, and nothing is changed', async () => {

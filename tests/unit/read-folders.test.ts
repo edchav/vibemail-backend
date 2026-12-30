@@ -1,8 +1,10 @@
+import type { TreeFolder } from '../../src/db/folders';
 import { messageCursor } from '../../src/read/cursor';
 import { addAccount, createApiWorld, fillMirror, signedIn, watched } from '../helpers/api-world';
 import type { ApiWorld } from '../helpers/api-world';
 import { graphError } from '../helpers/fake-graph';
 import { storeTestFolder } from '../helpers/mirror-store-suite';
+import { throughTheWaits } from '../helpers/sync-world';
 
 // The folder list (CONTRACT.md 4.7): `GET /api/v1/folders`. It returns the account's synced
 // folders as a flat list, which the UI builds its tree from. It reads the mirror and never
@@ -41,22 +43,58 @@ const failureOf = async (response: Response): Promise<Failure> => (await respons
 /** More pages than any list of these tests has. */
 const MOST_PAGES = 50;
 
-/** The ids on every page, read as the UI reads the list: until `nextCursor` is null. */
-async function everyPage(world: ApiWorld, jwt: string, pageSize: number): Promise<string[][]> {
+/**
+ * The ids on every page, read as the UI reads the list: until `nextCursor` is null. `between`
+ * is what happens to the mirror after a page that another one follows.
+ */
+async function everyPage(
+  world: ApiWorld,
+  jwt: string,
+  pageSize: number,
+  between: (page: number, ids: string[]) => Promise<void> = async () => undefined,
+): Promise<string[][]> {
   const pages: string[][] = [];
   let cursor: string | null = null;
   // A list whose cursor leads to nothing new has no end. The test then fails, and does not hang.
   while (pages.length < MOST_PAGES) {
     const params = new URLSearchParams({ pageSize: String(pageSize), ...(cursor === null ? {} : { cursor }) });
     const body: ListBody = await listed(await list(world, jwt, `?${params.toString()}`));
-    pages.push(body.data.map((folder) => folder.id));
+    const ids = body.data.map((folder) => folder.id);
+    pages.push(ids);
     cursor = body.meta.nextCursor;
     if (cursor === null) {
       return pages;
     }
+    await between(pages.length, ids);
   }
   throw new Error(`The list has not ended after ${MOST_PAGES} pages.`);
 }
+
+/**
+ * Stores the account's folder tree anew, as the folder round does when Outlook has changed
+ * (5.5). `change` is given the folders that the mirror holds, and gives back those of the new
+ * tree.
+ */
+async function storeChangedTree(
+  world: ApiWorld,
+  accountId: string,
+  change: (folders: TreeFolder[]) => TreeFolder[],
+): Promise<void> {
+  const state = await world.mirror.syncStates.get(accountId);
+  const link = state?.foldersDeltaLink ?? null;
+  const stored = await world.mirror.folders.storeTree(accountId, {
+    oldLink: link,
+    newLink: `${link ?? ''}&then=another-round`,
+    rootFolderId: state?.rootFolderId ?? null,
+    folders: change(await world.mirror.folders.list(accountId)),
+  });
+  if (!stored) {
+    throw new Error('The folder tree was not stored.');
+  }
+}
+
+// So long that any end that a cursor could have been given has come.
+const A_CENTURY_MS = 100 * 365 * 24 * 60 * 60 * 1000;
 
 const MOMENT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
@@ -153,6 +191,128 @@ describe('GET /api/v1/folders (4.7)', () => {
 
       expect(pages.flat()).toEqual(EVERY_ID);
       expect(pages.slice(0, -1).every((page) => page.length === pageSize)).toBe(true);
+    });
+
+    test('a folder that is renamed between two pages stays in its place (4.7)', async () => {
+      const { world, jwt, accountId } = await signedIn({}, many);
+      // By its new name the first of the two, which the first page holds, would be the last
+      // folder of the list, and the second, which a later page holds, would be the first.
+      const renamed = new Map([
+        ['folder-a', 'Zulu'],
+        ['folder-e', 'Aardvark'],
+      ]);
+
+      const pages = await everyPage(world, jwt, 2, async (page) => {
+        if (page === 1) {
+          await storeChangedTree(world, accountId, (folders) =>
+            folders.map((folder) => ({ ...folder, displayName: renamed.get(folder.id) ?? folder.displayName })),
+          );
+        }
+      });
+
+      expect(pages.flat()).toEqual(EVERY_ID);
+      // The list has the new names: by name its order is no longer that of the ids.
+      const { data } = await listed(await list(world, jwt));
+      expect(data.map((folder) => folder.displayName)).toEqual([
+        'Archive',
+        'Zulu',
+        'Folder B',
+        'Folder C',
+        'Folder D',
+        'Aardvark',
+        'Inbox',
+      ]);
+    });
+
+    test('a folder that is added between two pages makes no other come twice (C-6)', async () => {
+      const { world, jwt, accountId } = await signedIn({}, many);
+
+      const pages = await everyPage(world, jwt, 2, async (page) => {
+        // By its id the new folder comes before everything that the list holds.
+        await storeChangedTree(world, accountId, (folders) => [
+          ...folders,
+          storeTestFolder(`added-after-page-${page}`, { parentFolderId: 'inbox-id' }),
+        ]);
+      });
+
+      expect(pages.flat()).toEqual(EVERY_ID);
+      // The folders were added: the list holds one for each page that another followed.
+      const { data } = await listed(await list(world, jwt));
+      expect(data.map((folder) => folder.id)).toEqual([
+        'added-after-page-1',
+        'added-after-page-2',
+        'added-after-page-3',
+        ...EVERY_ID,
+      ]);
+    });
+
+    test.each<[string, (world: ApiWorld, accountId: string, id: string) => Promise<void>]>([
+      ['is deleted', (world, accountId, id) => world.mirror.folders.remove(accountId, id)],
+      [
+        'is no longer synced',
+        (world, accountId, id) =>
+          storeChangedTree(world, accountId, (folders) =>
+            folders.map((folder) => (folder.id === id ? { ...folder, synced: false } : folder)),
+          ),
+      ],
+    ])('a folder that %s between two pages takes no other with it (C-6)', async (_how, leave) => {
+      const { world, jwt, accountId } = await signedIn({}, many);
+
+      const pages = await everyPage(world, jwt, 2, async (_page, ids) => {
+        // The folder that the cursor stands for is gone when the next page is asked for.
+        await leave(world, accountId, ids[ids.length - 1]);
+      });
+
+      expect(pages.flat()).toEqual(EVERY_ID);
+      // The folders have left the list: the last one of each page that another followed.
+      const { data } = await listed(await list(world, jwt));
+      expect(data.map((folder) => folder.id)).toEqual(['archive-id', 'folder-b', 'folder-d', 'inbox-id']);
+    });
+
+    test('a cursor does not expire: a hundred years on it leads to the page that follows (3.1)', async () => {
+      const { world, jwt, accountId } = await signedIn({}, many);
+      const first = await listed(await list(world, jwt, '?pageSize=3'));
+
+      jest.useFakeTimers();
+      try {
+        jest.advanceTimersByTime(A_CENTURY_MS);
+        // The JWT of the sign-in ran out after a day (3.2), so the account has a new one.
+        const second = await throughTheWaits(
+          list(world, world.jwtFor(accountId), `?pageSize=3&cursor=${first.meta.nextCursor ?? ''}`).then(listed),
+        );
+
+        expect(first.data.map((folder) => folder.id)).toEqual(EVERY_ID.slice(0, 3));
+        expect(second.data.map((folder) => folder.id)).toEqual(EVERY_ID.slice(3, 6));
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test('a folder names its parent also when the parent is on another page (4.7)', async () => {
+      const { world, jwt } = await signedIn({}, ({ graph }) => {
+        graph.addFolder({ id: 'z-projects', displayName: 'Projects' });
+        graph.addFolder({ id: 'a-alpha', displayName: 'Alpha', parentFolderId: 'z-projects' });
+      });
+
+      const first = await listed(await list(world, jwt, '?pageSize=2'));
+      const second = await listed(await list(world, jwt, `?pageSize=2&cursor=${first.meta.nextCursor ?? ''}`));
+
+      expect([first, second].map((page) => page.data.map((folder) => [folder.id, folder.parentFolderId]))).toEqual([
+        [['a-alpha', 'z-projects'], ['archive-id', null]],
+        [['inbox-id', null], ['z-projects', null]],
+      ]);
+    });
+
+    // A folder can be deleted in Outlook while the UI reads the list. The cursor stays a place,
+    // also when nothing is left behind it.
+    test('a page is empty, and the last one, when every folder after its place has gone since', async () => {
+      const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+        graph.addFolder({ id: 'projects', displayName: 'Projects' });
+      });
+
+      const pages = await everyPage(world, jwt, 2, () => world.mirror.folders.remove(accountId, 'projects'));
+
+      expect(pages).toEqual([['archive-id', 'inbox-id'], []]);
     });
 
     test('nextCursor is null when nothing comes after the page, even a full one', async () => {
@@ -282,6 +442,19 @@ describe('GET /api/v1/folders (4.7)', () => {
     ]);
   });
 
+  test('gives the Inbox and the Archive the names they have in the language of the mailbox (4.7)', async () => {
+    const world = createApiWorld();
+    const accountId = await addAccount(world);
+    await fillMirror(world, accountId, [
+      storeTestFolder('a', { wellKnownName: 'inbox', displayName: 'Posteingang' }),
+      storeTestFolder('b', { wellKnownName: 'archive', displayName: 'Archiv' }),
+    ]);
+
+    const { data } = await listed(await list(world, world.jwtFor(accountId)));
+
+    expect(data.map((folder) => folder.displayName)).toEqual(['Posteingang', 'Archiv']);
+  });
+
   test('an account whose mailbox is not set up has no folders yet', async () => {
     const world = createApiWorld();
     const accountId = await addAccount(world);
@@ -312,6 +485,69 @@ describe('GET /api/v1/folders (4.7)', () => {
 
     expect(response.status).toBe(401);
     expect((await failureOf(response)).error.code).toBe('UNAUTHENTICATED');
+  });
+
+  // The list needs two readings: the page, and the root of the tree, by which it tells a top-level
+  // folder. Without the second a top-level folder would name a parent that no list holds.
+  test('a store that cannot name the root of the tree is answered 500 INTERNAL_ERROR as well', async () => {
+    let fails = false;
+    const { world, jwt } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        syncStates: {
+          ...stores.syncStates,
+          get: async (accountId) => {
+            if (fails) {
+              throw new Error('The sync state could not be read.');
+            }
+            return stores.syncStates.get(accountId);
+          },
+        },
+      }),
+    });
+    fails = true;
+
+    const response = await list(world, jwt);
+
+    expect(response.status).toBe(500);
+    expect((await failureOf(response)).error.code).toBe('INTERNAL_ERROR');
+    expect(world.logged).toEqual([
+      {
+        level: 'error',
+        event: 'request-failed',
+        fields: { failure: 'Error', message: 'The sync state could not be read.' },
+      },
+    ]);
+  });
+
+  // Both readings go to one database, so when it cannot be reached both fail. A failure that
+  // nobody waits for ends the process, and with it every request that the instance is answering.
+  // Jest fails the test for it.
+  test('when both of its readings fail the answer is 500 INTERNAL_ERROR, and no failure is left over', async () => {
+    let fails = false;
+    const read = async <T>(reading: () => Promise<T>): Promise<T> => {
+      if (fails) {
+        throw new Error('The database could not be reached.');
+      }
+      return reading();
+    };
+    const { world, jwt } = await signedIn({
+      stores: (stores) => ({
+        ...stores,
+        syncStates: { ...stores.syncStates, get: (id) => read(() => stores.syncStates.get(id)) },
+        folders: { ...stores.folders, pageSynced: (id, page) => read(() => stores.folders.pageSynced(id, page)) },
+      }),
+    });
+    fails = true;
+
+    const response = await list(world, jwt);
+    // Node reports a failure that nobody waits for once the work at hand is done.
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+
+    expect(response.status).toBe(500);
+    expect((await failureOf(response)).error.code).toBe('INTERNAL_ERROR');
   });
 
   test('a store that fails is answered 500 INTERNAL_ERROR, and the log says why', async () => {

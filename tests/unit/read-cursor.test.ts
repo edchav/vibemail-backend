@@ -9,9 +9,25 @@ const encode = (value: unknown): string => Buffer.from(JSON.stringify(value), 'u
 
 const PLACE = { receivedDateTime: '2026-12-14T09:30:12Z', id: 'AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD' };
 
+// So long that any end that a cursor could have been given has come.
+const A_CENTURY_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
 describe('the cursor of the message list', () => {
   test('gives back the place it was made from', () => {
     expect(readMessageCursor(messageCursor(PLACE))).toEqual(PLACE);
+  });
+
+  test('does not expire: a hundred years on it still gives back its place (3.1)', () => {
+    jest.useFakeTimers();
+    try {
+      const cursor = messageCursor(PLACE);
+
+      jest.advanceTimersByTime(A_CENTURY_MS);
+
+      expect(readMessageCursor(cursor)).toEqual(PLACE);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('is text that a query can carry as it is', () => {
@@ -74,6 +90,19 @@ describe('the cursor of the message list', () => {
 describe('the cursor of the folder list', () => {
   test('gives back the id it was made from', () => {
     expect(readFolderCursor(folderCursor(PLACE.id))).toBe(PLACE.id);
+  });
+
+  test('does not expire: a hundred years on it still gives back its id (3.1)', () => {
+    jest.useFakeTimers();
+    try {
+      const cursor = folderCursor(PLACE.id);
+
+      jest.advanceTimersByTime(A_CENTURY_MS);
+
+      expect(readFolderCursor(cursor)).toBe(PLACE.id);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('is text that a query can carry as it is', () => {

@@ -6,7 +6,7 @@ import { addAccount, createApiWorld, fillMirror, jsonOf, signedIn, watched } fro
 import type { ApiWorld } from '../helpers/api-world';
 import { graphError } from '../helpers/fake-graph';
 import { storeTestFolder, storeTestMessage } from '../helpers/mirror-store-suite';
-import { addMail, receivedAt } from '../helpers/sync-world';
+import { addMail, receivedAt, throughTheWaits } from '../helpers/sync-world';
 
 // The two endpoints that read messages (CONTRACT.md 4.2 and 4.6): the list, which leaves the
 // bodies out, and one message with its body. Both read the mirror and never call Graph. The
@@ -103,6 +103,47 @@ const newestFirst = (...folders: string[][]): string[] =>
       return left < right ? 1 : -1;
     });
 
+/**
+ * A message as Graph sends one that has nothing a message can be without (6.1): each of the
+ * eight properties that may be null is null, and so are the name of one recipient and the
+ * address of another.
+ */
+const BARE_IN_GRAPH = {
+  id: 'the-bare-one',
+  conversationId: null,
+  internetMessageId: null,
+  subject: null,
+  from: null,
+  sender: null,
+  sentDateTime: null,
+  inferenceClassification: null,
+  webLink: null,
+  toRecipients: [
+    { emailAddress: { name: null, address: 'no-name@example.com' } },
+    { emailAddress: { name: 'No Address', address: null } },
+  ],
+};
+
+/** What the API gives of that message in the same fields (6.3). */
+const BARE = {
+  id: 'the-bare-one',
+  conversationId: null,
+  internetMessageId: null,
+  subject: null,
+  from: null,
+  sender: null,
+  sentDateTime: null,
+  inferenceClassification: null,
+  webLink: null,
+  toRecipients: [
+    { name: null, address: 'no-name@example.com' },
+    { name: 'No Address', address: null },
+  ],
+};
+
+// So long that any end that a cursor could have been given has come.
+const A_CENTURY_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
 describe('GET /api/v1/messages (4.2)', () => {
   test('returns the messages of the mirror, the newest first', async () => {
     const { world, jwt } = await signedIn({}, ({ graph }) => {
@@ -140,6 +181,62 @@ describe('GET /api/v1/messages (4.2)', () => {
     expect(JSON.stringify(data)).not.toContain('The body of inbox-id-mail-0001</p>');
   });
 
+  // The list is the mirror as it is. Filters and conversation views are out of scope.
+  test('lists every message: those of one conversation, a copy in another folder, and what Outlook puts under Other', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      const question = { conversationId: 'the-lunch', internetMessageId: '<question@example.com>' };
+      graph.addMessage('inbox-id', { id: 'question', ...question });
+      graph.addMessage('inbox-id', { id: 'answer', conversationId: 'the-lunch' });
+      graph.addMessage('archive-id', { id: 'copy-of-the-question', ...question });
+      graph.addMessage('inbox-id', { id: 'newsletter', inferenceClassification: 'other' });
+    });
+
+    const { data } = await listed(await list(world, jwt));
+
+    expect(data.map((message) => message.id).sort()).toEqual(['answer', 'copy-of-the-question', 'newsletter', 'question']);
+  });
+
+  // A page of full bodies can exceed what Vercel lets through (4.6), so no page has them: not the
+  // pages after the first, and not the list of one folder.
+  test.each(['', 'folderId=inbox-id&'])('every page of the list with the query %p leaves the bodies out', async (query) => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      addMail(graph, 'inbox-id', 3);
+    });
+
+    const first = await listed(await list(world, jwt, `?${query}pageSize=2`));
+    const second = await listed(
+      await list(world, jwt, `?${query}pageSize=2&cursor=${first.meta.nextCursor ?? ''}`),
+    );
+
+    const messages = [...first.data, ...second.data];
+    expect(messages).toHaveLength(3);
+    for (const message of messages) {
+      expect(Object.keys(message).sort()).toEqual(SUMMARY_KEYS);
+    }
+  });
+
+  test('shows the whole preview, the subject as it was written and every recipient, as one message does', async () => {
+    const world = createApiWorld();
+    const accountId = await addAccount(world);
+    const jwt = world.jwtFor(accountId);
+    const held = {
+      subject: '  Re: two  spaces ',
+      bodyPreview: 'p'.repeat(255),
+      toRecipients: Array.from({ length: 30 }, (_, at) => ({
+        name: `Person ${at}`,
+        address: `person-${at}@example.com`,
+      })),
+    };
+    await fillMirror(world, accountId, [storeTestFolder('a-folder')], [
+      storeTestMessage('to-many', { parentFolderId: 'a-folder', ...held }),
+    ]);
+
+    const { data } = await listed(await list(world, jwt));
+    expect(data).toEqual([expect.objectContaining(held)]);
+    const alone = await one(world, jwt, 'to-many');
+    expect(await alone.json()).toMatchObject({ data: held });
+  });
+
   test('gives a message as the contract shapes it (6.3)', async () => {
     const { world, jwt } = await signedIn({}, ({ graph }) => {
       graph.addMessage('inbox-id', {
@@ -156,8 +253,9 @@ describe('GET /api/v1/messages (4.2)', () => {
         receivedDateTime: '2026-12-14T09:30:12Z',
         sentDateTime: '2026-12-14T09:30:05Z',
         lastModifiedDateTime: '2026-12-14T09:30:13Z',
+        // Read, and without attachments: the next test has the two the other way round.
         isRead: true,
-        hasAttachments: true,
+        hasAttachments: false,
         importance: 'high',
         inferenceClassification: 'other',
         flag: { flagStatus: 'flagged' },
@@ -186,7 +284,7 @@ describe('GET /api/v1/messages (4.2)', () => {
         sentDateTime: '2026-12-14T09:30:05Z',
         lastModifiedDateTime: '2026-12-14T09:30:13Z',
         isRead: true,
-        hasAttachments: true,
+        hasAttachments: false,
         importance: 'high',
         inferenceClassification: 'other',
         flagStatus: 'flagged',
@@ -195,6 +293,77 @@ describe('GET /api/v1/messages (4.2)', () => {
         fetchedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/) as unknown as string,
       },
     ]);
+  });
+
+  // The other values of the fixture above: unread and with attachments, focused, and with every
+  // list as Graph sends one that is empty. Such a message came to the mailbox as a blind copy.
+  test('gives a message whose lists are empty as the contract shapes it (6.3)', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', {
+        id: 'the-notice',
+        conversationId: 'another-conversation',
+        internetMessageId: '<CAB67890@mail.example.com>',
+        subject: 'The office is closed on Monday',
+        bodyPreview: 'The office is closed on Monday.',
+        from: { emailAddress: { name: 'The Office', address: 'office@example.com' } },
+        sender: { emailAddress: { name: 'The Office', address: 'office@example.com' } },
+        toRecipients: [],
+        ccRecipients: [],
+        bccRecipients: [],
+        replyTo: [],
+        receivedDateTime: '2026-12-15T07:00:00Z',
+        sentDateTime: '2026-12-15T06:59:58Z',
+        lastModifiedDateTime: '2026-12-15T07:00:01Z',
+        isRead: false,
+        hasAttachments: true,
+        importance: 'low',
+        inferenceClassification: 'focused',
+        flag: { flagStatus: 'complete' },
+        categories: [],
+        webLink: 'https://outlook.live.com/owa/?ItemID=the-notice',
+      });
+    });
+
+    const { data } = await listed(await list(world, jwt));
+
+    expect(data).toEqual([
+      {
+        id: 'the-notice',
+        conversationId: 'another-conversation',
+        internetMessageId: '<CAB67890@mail.example.com>',
+        parentFolderId: 'inbox-id',
+        subject: 'The office is closed on Monday',
+        bodyPreview: 'The office is closed on Monday.',
+        from: { name: 'The Office', address: 'office@example.com' },
+        sender: { name: 'The Office', address: 'office@example.com' },
+        toRecipients: [],
+        ccRecipients: [],
+        bccRecipients: [],
+        replyTo: [],
+        receivedDateTime: '2026-12-15T07:00:00Z',
+        sentDateTime: '2026-12-15T06:59:58Z',
+        lastModifiedDateTime: '2026-12-15T07:00:01Z',
+        isRead: false,
+        hasAttachments: true,
+        importance: 'low',
+        inferenceClassification: 'focused',
+        flagStatus: 'complete',
+        categories: [],
+        webLink: 'https://outlook.live.com/owa/?ItemID=the-notice',
+        fetchedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/) as unknown as string,
+      },
+    ]);
+  });
+
+  test('gives null for what a message does not have (6.3)', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', BARE_IN_GRAPH);
+    });
+
+    const { data } = await listed(await list(world, jwt));
+
+    expect(data).toHaveLength(1);
+    expect(data[0]).toMatchObject(BARE);
   });
 
   test('an account without mail gets an empty list', async () => {
@@ -271,6 +440,37 @@ describe('GET /api/v1/messages (4.2)', () => {
       expect(pages.flat()).toEqual(newestFirst(inbox, archive));
     });
 
+    // Mail can be deleted or moved in Outlook while the user reads on here. The cursor stays a
+    // place, also when nothing is left behind it.
+    test('a page is empty, and the last one, when all that came after its place has gone since', async () => {
+      let sent: string[] = [];
+      const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+        sent = addMail(graph, 'inbox-id', 3);
+      });
+      const [newest, second, oldest] = newestFirst(sent);
+
+      const pages = await everyPage(world, jwt, { folderId: 'inbox-id', pageSize: '2' }, async () => {
+        await world.mirror.messages.remove(accountId, oldest, new Date().toISOString());
+      });
+
+      expect(pages).toEqual([[newest, second], []]);
+    });
+
+    test('messages that came within one second are each on one page, whatever the fraction (C-6)', async () => {
+      const { world, jwt } = await signedIn({}, ({ graph }) => {
+        for (const fraction of ['', '.125', '.25', '.5', '.875']) {
+          graph.addMessage('inbox-id', {
+            id: `at${fraction}`,
+            receivedDateTime: `2026-12-14T09:30:12${fraction}Z`,
+          });
+        }
+      });
+
+      const pages = await everyPage(world, jwt, { pageSize: '1' });
+
+      expect(pages).toEqual([['at.875'], ['at.5'], ['at.25'], ['at.125'], ['at']]);
+    });
+
     test('a message that arrives between two pages is not repeated, and pushes none out (C-6)', async () => {
       let inbox: string[] = [];
       const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
@@ -303,6 +503,32 @@ describe('GET /api/v1/messages (4.2)', () => {
 
       expect(pages.flat()).toEqual(newestFirst(inbox));
     });
+
+    test('a cursor does not expire: a hundred years on it leads to the page that follows (3.1)', async () => {
+      let inbox: string[] = [];
+      const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+        inbox = addMail(graph, 'inbox-id', 5);
+      });
+      const first = await listed(await list(world, jwt, '?pageSize=2'));
+
+      jest.useFakeTimers();
+      try {
+        jest.advanceTimersByTime(A_CENTURY_MS);
+        // The JWT of the sign-in ran out after a day (3.2), so the account has a new one.
+        const second = await throughTheWaits(
+          list(
+            world,
+            world.jwtFor(accountId),
+            `?pageSize=2&cursor=${encodeURIComponent(first.meta.nextCursor ?? '')}`,
+          ).then(listed),
+        );
+
+        expect(first.data.map((message) => message.id)).toEqual(newestFirst(inbox).slice(0, 2));
+        expect(second.data.map((message) => message.id)).toEqual(newestFirst(inbox).slice(2, 4));
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 
   describe('folderId', () => {
@@ -317,6 +543,41 @@ describe('GET /api/v1/messages (4.2)', () => {
 
       expect(pages.map((page) => page.length)).toEqual([3, 3, 1]);
       expect(pages.flat()).toEqual(newestFirst(archive));
+    });
+
+    // Folders of the user can stand in one another. Outlook shows the mail of each on its own.
+    test('of a folder that holds other folders gives the messages in it, and not those in the others (C-5)', async () => {
+      const { world, jwt } = await signedIn({}, ({ graph }) => {
+        graph.addFolder({ id: 'projects', displayName: 'Projects' });
+        graph.addFolder({ id: 'alpha', displayName: 'Alpha', parentFolderId: 'projects' });
+        graph.addMessage('projects', { id: 'in-projects' });
+        graph.addMessage('alpha', { id: 'in-alpha' });
+      });
+
+      const pages = [
+        await listed(await list(world, jwt, '?folderId=projects')),
+        await listed(await list(world, jwt, '?folderId=alpha')),
+      ];
+
+      expect(pages.map((page) => page.data.map((message) => message.id))).toEqual([['in-projects'], ['in-alpha']]);
+    });
+
+    test('two folders that are asked for at the same moment each give their own messages', async () => {
+      let [inbox, archive]: string[][] = [[], []];
+      const { world, jwt } = await signedIn({}, ({ graph }) => {
+        inbox = addMail(graph, 'inbox-id', 2);
+        archive = addMail(graph, 'archive-id', 3);
+      });
+
+      const pages = await Promise.all([
+        list(world, jwt, '?folderId=inbox-id').then(listed),
+        list(world, jwt, '?folderId=archive-id').then(listed),
+      ]);
+
+      expect(pages.map((page) => page.data.map((message) => message.id))).toEqual([
+        newestFirst(inbox),
+        newestFirst(archive),
+      ]);
     });
 
     test('is percent-encoded in the query, and may hold any character (3.1)', async () => {
@@ -439,6 +700,22 @@ describe('GET /api/v1/messages (4.2)', () => {
       expect(await failureOf(response)).toEqual(NOT_FOUND);
     });
 
+    // A page with a cursor is a request like any other: the folder has to be there for it too. An
+    // empty last page would tell the UI that it has read the folder to its end.
+    test('for a folder that has left the mirror since the page before', async () => {
+      const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
+        addMail(graph, 'archive-id', 3);
+      });
+      const { meta } = await listed(await list(world, jwt, '?folderId=archive-id&pageSize=2'));
+      expect(meta.nextCursor).not.toBeNull();
+      await world.mirror.folders.remove(accountId, 'archive-id');
+
+      const response = await list(world, jwt, `?folderId=archive-id&pageSize=2&cursor=${meta.nextCursor ?? ''}`);
+
+      expect(response.status).toBe(404);
+      expect((await failureOf(response)).error.code).toBe('FOLDER_NOT_FOUND');
+    });
+
     test('for a folder of another account (C-4)', async () => {
       const { world, jwt } = await signedIn();
       const other = await addAccount(world);
@@ -497,6 +774,34 @@ describe('GET /api/v1/messages (4.2)', () => {
       expect(theirInbox.data.map((message) => message.id)).toEqual(['their-mail']);
     });
 
+    // One instance of a function answers several requests at the same time. What it has found out
+    // for one of them must not reach another.
+    test('two accounts that ask at the same moment are each answered as when they ask alone', async () => {
+      const { world, jwt } = await signedIn({}, ({ graph }) => {
+        graph.addMessage('inbox-id', { id: 'the-same-id', subject: 'Mine' });
+      });
+      const other = await addAccount(world);
+      await fillMirror(world, other, [storeTestFolder('their-folder')], [
+        storeTestMessage('the-same-id', { parentFolderId: 'their-folder', subject: 'Theirs' }),
+      ]);
+      const everything = (token: string): Array<Promise<Response>> => [
+        list(world, token),
+        one(world, token, 'the-same-id'),
+        world.call(world.handlers.folders, 'GET', '/api/v1/folders', { jwt: token }),
+      ];
+      const textsOf = async (answers: Array<Promise<Response>>): Promise<string[]> =>
+        Promise.all(answers.map(async (answer) => (await answer).text()));
+      const mine = await textsOf(everything(jwt));
+      const theirs = await textsOf(everything(world.jwtFor(other)));
+      expect(mine[0]).toContain('"Mine"');
+      expect(theirs[0]).toContain('"Theirs"');
+      expect(theirs[1]).toContain('"Theirs"');
+
+      const together = await textsOf([...everything(jwt), ...everything(world.jwtFor(other))]);
+
+      expect(together).toEqual([...mine, ...theirs]);
+    });
+
     test('a cursor of one account marks a place and grants nothing (3.1)', async () => {
       const { world, jwt } = await signedIn({}, ({ graph }) => {
         addMail(graph, 'inbox-id', 3);
@@ -549,6 +854,36 @@ describe('GET /api/v1/messages (4.2)', () => {
 
     expect(response.status).toBe(401);
     expect((await failureOf(response)).error.code).toBe('UNAUTHENTICATED');
+  });
+
+  // The list of one folder reads the mirror twice: the folder first, then its messages. A folder
+  // that could not be looked up is not one that the account does not have.
+  test('a store that fails at the folder is answered 500 INTERNAL_ERROR, and not 404', async () => {
+    const world = createApiWorld({
+      stores: (stores) => ({
+        ...stores,
+        folders: {
+          ...stores.folders,
+          get: async () => {
+            throw new Error('The folder could not be read.');
+          },
+        },
+      }),
+    });
+    const accountId = await addAccount(world);
+    await fillMirror(world, accountId, [storeTestFolder('a-folder')]);
+
+    const response = await list(world, world.jwtFor(accountId), '?folderId=a-folder');
+
+    expect(response.status).toBe(500);
+    expect((await failureOf(response)).error).toEqual({
+      code: 'INTERNAL_ERROR',
+      message: expect.any(String),
+      details: [],
+    });
+    expect(world.logged).toEqual([
+      { level: 'error', event: 'request-failed', fields: { failure: 'Error', message: 'The folder could not be read.' } },
+    ]);
   });
 
   test('a store that fails is answered 500 INTERNAL_ERROR, and the log says why', async () => {
@@ -604,6 +939,32 @@ describe('GET /api/v1/messages/{id} (4.6)', () => {
     });
   });
 
+  // Whoever shows the message treats its HTML as untrusted (4.6). The engine changes nothing in it.
+  test.each<[string, Message['body']]>([
+    ['with all that the sender wrote', {
+      contentType: 'html',
+      content: '<style>p { color: red }</style><img src="https://example.com/a.png" onload="x()"><p>Gr\u00fc\u00dfe \u{1f389}\u2028bis Freitag</p>',
+    }],
+    ['with white space at both ends', { contentType: 'html', content: '\r\n  <p>Hello</p>\r\n\r\n' }],
+    ['that is empty', { contentType: 'html', content: '' }],
+    ['that is plain text', { contentType: 'text', content: 'Are you free at 12:30?' }],
+    ['of more than 1 MB', { contentType: 'html', content: `<p>${'x'.repeat(1_200_000)}</p>` }],
+  ])('returns a body %s as the mirror holds it', async (_what, body) => {
+    const world = createApiWorld();
+    const accountId = await addAccount(world);
+    await fillMirror(world, accountId, [storeTestFolder('a-folder')], [
+      storeTestMessage('the-lunch', { parentFolderId: 'a-folder', body }),
+    ]);
+
+    const response = await one(world, world.jwtFor(accountId), 'the-lunch');
+
+    expect(response.status).toBe(200);
+    const { data } = (await response.json()) as { data: Message };
+    // Not with `toEqual`: a text of 1 MB that is wrong would be printed whole.
+    expect(data.body?.contentType).toBe(body.contentType);
+    expect(data.body?.content === body.content).toBe(true);
+  });
+
   test('gives the same fields as the list, and the body on top', async () => {
     const { world, jwt } = await signedIn({}, ({ graph }) => {
       addMail(graph, 'archive-id', 1);
@@ -617,6 +978,43 @@ describe('GET /api/v1/messages/{id} (4.6)', () => {
     expect(body.contentType).toBe('html');
   });
 
+  // The mirror changes through a delivery or another instance as well, and no request of this
+  // instance tells it so.
+  test('the list and the message show at each request what the mirror holds by then', async () => {
+    const world = createApiWorld();
+    const accountId = await addAccount(world);
+    const jwt = world.jwtFor(accountId);
+    const lunch = storeTestMessage('the-lunch', { parentFolderId: 'a-folder', isRead: false });
+    await fillMirror(world, accountId, [storeTestFolder('a-folder')], [lunch]);
+    const readStates = async (): Promise<unknown[]> => {
+      const { data } = await listed(await list(world, jwt));
+      const alone = (await jsonOf(await one(world, jwt, 'the-lunch'))).data as Message;
+      return [data.map((message) => message.isRead), alone.isRead];
+    };
+    expect(await readStates()).toEqual([[false], false]);
+
+    await world.mirror.messages.upsert(accountId, [
+      { ...lunch, isRead: true, fetchedAt: '2026-12-22T10:00:00.000Z' },
+    ]);
+
+    expect(await readStates()).toEqual([[true], true]);
+
+    await world.mirror.messages.remove(accountId, 'the-lunch', '2026-12-23T10:00:00.000Z');
+
+    expect((await listed(await list(world, jwt))).data).toEqual([]);
+    expect((await one(world, jwt, 'the-lunch')).status).toBe(404);
+  });
+
+  test('gives null for what the message does not have (6.3)', async () => {
+    const { world, jwt } = await signedIn({}, ({ graph }) => {
+      graph.addMessage('inbox-id', BARE_IN_GRAPH);
+    });
+
+    const { data } = (await jsonOf(await one(world, jwt, BARE.id))) as unknown as { data: Message };
+
+    expect(data).toMatchObject(BARE);
+  });
+
   test('the id is percent-encoded in the path, and may hold any character (3.1)', async () => {
     const id = 'AQMk/AD+Aw=AT M0&?#%é📬';
     const { world, jwt } = await signedIn({}, ({ graph }) => {
@@ -627,6 +1025,29 @@ describe('GET /api/v1/messages/{id} (4.6)', () => {
 
     expect(response.status).toBe(200);
     expect(((await response.json()) as { data: Message }).data.id).toBe(id);
+  });
+
+  // An id is opaque (3.1). One that looks padded, or as if it were encoded once more, is the id
+  // that was sent and no other. A plus sign in a path stands for itself, unlike one in a query.
+  test('an id is taken to the letter, in the path and as folderId (3.1)', async () => {
+    const world = createApiWorld();
+    const accountId = await addAccount(world);
+    const jwt = world.jwtFor(accountId);
+    const ids = [' padded ', 'a%2Fb', 'a%20b', 'a+b'];
+    await fillMirror(
+      world,
+      accountId,
+      ids.map((id) => storeTestFolder(id)),
+      ids.map((id) => storeTestMessage(id, { parentFolderId: id })),
+    );
+
+    for (const id of ids) {
+      expect((await jsonOf(await one(world, jwt, id))).data).toMatchObject({ id });
+      const { data } = await listed(await list(world, jwt, `?folderId=${encodeURIComponent(id)}`));
+      expect(data.map((message) => message.id)).toEqual([id]);
+    }
+    const withPlus = await world.call(world.handlers.message, 'GET', `${MESSAGES}/a+b`, { jwt });
+    expect((await jsonOf(withPlus)).data).toMatchObject({ id: 'a+b' });
   });
 
   test('ignores a query (3.1)', async () => {

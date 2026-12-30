@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 
 import notFoundFunction from '../../api/not-found';
-import type { Handlers } from '../../src/handlers';
+import type { Handlers, Stores } from '../../src/handlers';
 import type { Handler } from '../../src/middleware/error';
 import {
   addAccount,
@@ -20,20 +20,20 @@ import {
   TEST_FRONTEND_URL,
   watched,
 } from '../helpers/api-world';
-import type { ApiWorld, SignedIn } from '../helpers/api-world';
-import { AUTHORIZE_ENDPOINT } from '../helpers/fake-microsoft';
+import type { ApiWorld, ApiWorldOptions, SignedIn } from '../helpers/api-world';
+import { AUTHORIZE_ENDPOINT, refusal } from '../helpers/fake-microsoft';
 import { graphError } from '../helpers/fake-graph';
 import {
   FUNCTION_FILES,
   functionAt,
   patternOf,
   rewrites,
-  ROOT,
   serve,
   servedAt,
   vercelJson,
 } from '../helpers/http-server';
 import { storeTestFolder } from '../helpers/mirror-store-suite';
+import { engineFiles, filesBelow, ROOT, textOf } from '../helpers/repository';
 import { addMail, receivedAt } from '../helpers/sync-world';
 import { TEST_FRONTEND_ORIGIN } from '../helpers/test-env';
 import type { TestEnv } from '../helpers/test-env';
@@ -43,7 +43,9 @@ import type { TestEnv } from '../helpers/test-env';
 // as Vercel's documentation says Vercel does, with the rewrites of the repository's
 // `vercel.json`, and supertest calls them. What every endpoint has to do alike is tested here:
 // the routes (section 4), the JWT (3.2), the headers for cross-origin calls (C-7), the error
-// envelope (C-1), and the answer to settings that cannot be read (8.1).
+// envelope (C-1), and the answer to settings that cannot be read (8.1). The last group sends,
+// for every row of every error table of section 4, a request that is answered with that row
+// (C-2), and reads the rows from CONTRACT.md itself.
 
 const ID = 'the-lunch';
 const MESSAGES = '/api/v1/messages';
@@ -70,6 +72,8 @@ interface Sent {
   authorization?: string;
   /** Sent as JSON. */
   body?: object;
+  /** Sent as it is written, as `application/json`: a body that is no JSON. */
+  text?: string;
   headers?: Record<string, string>;
 }
 
@@ -93,6 +97,9 @@ async function call(world: ApiWorld, method: Method, path: string, sent: Sent = 
   if (sent.body !== undefined) {
     test = test.send(sent.body);
   }
+  if (sent.text !== undefined) {
+    test = test.set('Content-Type', 'application/json').send(sent.text);
+  }
   const response = await test;
   return {
     status: response.status,
@@ -102,6 +109,10 @@ async function call(world: ApiWorld, method: Method, path: string, sent: Sent = 
   };
 }
 
+/** The `name=value` of the cookie that the login route has set, as a browser sends it back. */
+const cookieSetBy = (started: Answer): string =>
+  (started.headers['set-cookie'] as string[])[0].split(';')[0];
+
 interface Failure {
   error: { code: string; message: string; details: unknown[] };
 }
@@ -109,10 +120,16 @@ interface Failure {
 /** The code of an error answer, or null for an answer that is none. */
 const codeOf = (answer: Answer): string | null => (answer.body as Partial<Failure>).error?.code ?? null;
 
-/** An error as the contract shapes it (3.1, C-1): the envelope, and nothing beside it. */
+/**
+ * An error as the contract shapes it (3.1, C-1): the envelope, and nothing beside it. It sets no
+ * cookie. The callback's `500` may clear the one of the sign-in: the contract does not say
+ * whether it does (3.2, 4.1).
+ */
 function expectFailure(answer: Answer, status: number, code: string): Failure['error'] {
   expect({ status: answer.status, code: codeOf(answer) }).toEqual({ status, code });
   expect(answer.headers['content-type']).toBe('application/json; charset=utf-8');
+  const cookies = [answer.headers['set-cookie'] ?? []].flat();
+  expect(cookies.filter((cookie) => !cookie.startsWith('vm_oauth=;'))).toEqual([]);
   const body = answer.body as Failure;
   expect(Object.keys(body)).toEqual(['error']);
   expect(Object.keys(body.error).sort()).toEqual(['code', 'details', 'message']);
@@ -163,12 +180,6 @@ const withTheLunch = (options: Parameters<typeof signedIn>[0] = {}): Promise<Sig
   signedIn(options, ({ graph }) => {
     graph.addMessage('inbox-id', { id: ID, subject: 'Lunch on Friday?', isRead: false });
   });
-
-function filesBelow(folder: string): string[] {
-  return readdirSync(join(ROOT, folder), { withFileTypes: true }).flatMap((entry) =>
-    entry.isDirectory() ? filesBelow(`${folder}/${entry.name}`) : [`${folder}/${entry.name}`],
-  );
-}
 
 describe('the files of 8.5', () => {
   // The course's prompt asks for a `crons` array. The contract has a schedule of Vercel
@@ -290,10 +301,9 @@ describe('the files of 8.5', () => {
 // file builds the provider, the composition. The reader of the settings takes from it the type
 // of the settings that it wants, and nothing that runs.
 describe('only the provider knows Microsoft (7.6)', () => {
-  const OUTSIDE = [...filesBelow('src'), ...filesBelow('api')]
+  const OUTSIDE = engineFiles()
     .filter((file) => !file.startsWith('src/providers/'))
     .sort();
-  const textOf = (file: string): string => readFileSync(join(ROOT, file), 'utf8');
   /** The modules that a file names: in an import, in an export, or in a call of `import` or `require`. */
   const namedIn = (file: string): string[] =>
     [
@@ -358,7 +368,7 @@ describe('the engine over HTTP, from the sign-in on (4.1 to 4.8)', () => {
     expect(started.status).toBe(302);
     const signInUrl = String(started.headers.location);
     expect(signInUrl.startsWith(`${AUTHORIZE_ENDPOINT}?`)).toBe(true);
-    const cookie = (started.headers['set-cookie'] as string[])[0].split(';')[0];
+    const cookie = cookieSetBy(started);
     expect(cookie.startsWith('vm_oauth=')).toBe(true);
 
     // 4.1: Microsoft sends the browser back, and the callback sends it on to the UI with a JWT.
@@ -1190,6 +1200,42 @@ describe('an account that needs a new sign-in (T6.3)', () => {
   });
 });
 
+describe('a grant that has ended while the store fails (3.3, D33)', () => {
+  test('is answered 500 INTERNAL_ERROR, and the next request finds it ended again', async () => {
+    let away = false;
+    const { world, jwt, accountId } = await withTheLunch({
+      stores: (stores) => ({
+        ...stores,
+        accounts: {
+          ...stores.accounts,
+          markReauthRequired: async (id, seenUpdatedAt) => {
+            if (away) {
+              throw new Error('The database gave no answer.');
+            }
+            return stores.accounts.markReauthRequired(id, seenUpdatedAt);
+          },
+        },
+      }),
+    });
+    const markRead = (): Promise<Answer> => {
+      // Graph refuses the token, so a new one is asked for, and Microsoft refuses that.
+      world.graph.answerNext(401, graphError('InvalidAuthenticationToken'));
+      return call(world, 'patch', ONE_MESSAGE, { jwt, body: { isRead: true } });
+    };
+    const status = (): string | undefined =>
+      world.accounts.rows().find((row) => row.id === accountId)?.status;
+    world.microsoft.revokeGrant();
+
+    away = true;
+    expectFailure(await markRead(), 500, 'INTERNAL_ERROR');
+    expect(status()).toBe('active');
+
+    away = false;
+    expectFailure(await markRead(), 401, 'REAUTH_REQUIRED');
+    expect(status()).toBe('reauth_required');
+  });
+});
+
 describe("calls from the UI's origin (3.2, C-7)", () => {
   const PREFLIGHT = {
     Origin: TEST_FRONTEND_ORIGIN,
@@ -1224,6 +1270,22 @@ describe("calls from the UI's origin (3.2, C-7)", () => {
     expect(answer.status).toBe(204);
     expect(corsOf(answer)).toEqual(CORS);
   });
+
+  test.each(JWT_ENDPOINTS)(
+    'a call of %s from another origin is told the same: its own origin is never named',
+    async (_name, method, path, body, ok) => {
+      const { world, jwt } = await withTheLunch();
+      const headers = { Origin: 'https://another.example' };
+
+      const answered = await call(world, method, path, { jwt, body, headers });
+      const refused = await call(world, method, path, { body, headers });
+
+      // The browser of that page does not hand it the answer: the one origin that may read it
+      // is another. No answer names the origin that asked, or `*`.
+      expect([answered.status, corsOf(answered)]).toEqual([ok, CORS]);
+      expect([refused.status, corsOf(refused)]).toEqual([401, CORS]);
+    },
+  );
 
   test('the origin is that of FRONTEND_URL, without its path', async () => {
     const world = createApiWorld({ env: { FRONTEND_URL: 'http://localhost:5173/inbox?view=all' } });
@@ -1279,6 +1341,8 @@ describe("calls from the UI's origin (3.2, C-7)", () => {
     ]);
     for (const [what, status, code, answer] of answers) {
       expect([what, corsOf(answer)]).toEqual([what, CORS]);
+      // And no cache may keep it (3.2, D34).
+      expect([what, answer.headers['cache-control']]).toEqual([what, 'no-store']);
       if (code !== null) {
         expectFailure(answer, status, code);
       }
@@ -1304,6 +1368,87 @@ describe("calls from the UI's origin (3.2, C-7)", () => {
     for (const answer of answers) {
       expect(corsOf(answer)).toEqual(NO_CORS);
     }
+  });
+});
+
+describe('the one cookie of the engine (3.2)', () => {
+  const cookiesOf = (answer: Answer): string[] => {
+    const set = answer.headers['set-cookie'];
+    const cookies = set === undefined ? [] : Array.isArray(set) ? set : [set];
+    return cookies.map((cookie) => cookie.slice(0, cookie.indexOf('=')));
+  };
+
+  test('no endpoint but the two of the sign-in sets a cookie: not when it answers a call, and not when it refuses one', async () => {
+    const { world, jwt } = await withTheLunch();
+    const answers: Array<[string, Answer]> = [];
+    for (const [name, method, path, body] of JWT_ENDPOINTS) {
+      answers.push([name, await call(world, method, path, { jwt, body })]);
+      answers.push([`${name}, without a JWT`, await call(world, method, path, { body })]);
+    }
+    answers.push(['a preflight', await call(world, 'options', MESSAGES)]);
+    answers.push([
+      'a delivery of the webhook',
+      await call(world, 'post', WEBHOOK, { body: { value: [world.graph.notification(ID)] } }),
+    ]);
+    answers.push(['a delivery that is refused', await call(world, 'post', WEBHOOK, { body: {} })]);
+    answers.push(['the handshake of the webhook', await call(world, 'post', `${WEBHOOK}?validationToken=abc`)]);
+    answers.push([
+      'the daily run',
+      await call(world, 'post', CRON, { authorization: `Bearer ${world.env.CRON_SECRET}` }),
+    ]);
+    answers.push(['the daily run, without its secret', await call(world, 'post', CRON)]);
+    answers.push(['another path', await call(world, 'get', '/nowhere')]);
+    await world.settled();
+
+    expect(answers.map(([what, answer]) => [what, answer.status, cookiesOf(answer)])).toEqual([
+      ...JWT_ENDPOINTS.flatMap(([name, , , , ok]) => [
+        [name, ok, []],
+        [`${name}, without a JWT`, 401, []],
+      ]),
+      ['a preflight', 204, []],
+      ['a delivery of the webhook', 202, []],
+      ['a delivery that is refused', 400, []],
+      ['the handshake of the webhook', 200, []],
+      ['the daily run', 200, []],
+      ['the daily run, without its secret', 401, []],
+      ['another path', 404, []],
+    ]);
+    // The two that set one: the login route begins the cookie, and the callback ends it.
+    const started = await call(world, 'get', LOGIN_PATH);
+    const back = await call(world, 'get', `${CALLBACK_PATH}?code=a&state=b`);
+    expect([cookiesOf(started), cookiesOf(back)]).toEqual([['vm_oauth'], ['vm_oauth']]);
+  });
+});
+
+describe('a query parameter that an endpoint does not know is ignored (3.1)', () => {
+  test('a mark-as-read with some changes the message of its path, to the state of its body', async () => {
+    const { world, jwt } = await withTheLunch();
+
+    const answer = await call(world, 'patch', `${ONE_MESSAGE}?isRead=false&id=another&fields=subject`, {
+      jwt,
+      body: { isRead: true },
+    });
+
+    expect(answer.status).toBe(200);
+    expect((answer.body as { data: object }).data).toMatchObject({ id: ID, isRead: true });
+  });
+
+  test('a sign-in comes through when the address of the callback has more than the code and the state', async () => {
+    const world = createApiWorld();
+    const started = await call(world, 'get', LOGIN_PATH);
+    const cookie = cookieSetBy(started);
+    const { code, state } = world.microsoft.authorize(String(started.headers.location));
+    const query = new URLSearchParams({
+      code,
+      client_info: 'eyJ1aWQiOiIwMCIsInV0aWQiOiIwMCJ9',
+      state: state ?? '',
+      session_state: '00000000-0000-4000-8000-000000000000',
+    }).toString();
+
+    const back = await call(world, 'get', `${CALLBACK_PATH}?${query}`, { headers: { Cookie: cookie } });
+
+    expect(back.status).toBe(302);
+    expect(String(back.headers.location).startsWith(`${TEST_FRONTEND_URL}#token=`)).toBe(true);
   });
 });
 
@@ -1720,6 +1865,39 @@ describe('the cron endpoint over HTTP (4.9)', () => {
     expect([world.graph.requests.length, world.microsoft.requests.length]).toEqual(sent);
   });
 
+  test('when that account signs in again it gets a new subscription, and the daily run renews it from then on (5.13)', async () => {
+    const { world, jwt, accountId } = await signedIn();
+    const old = String(world.graph.subscriptions()[0]?.id);
+    world.microsoft.revokeGrant();
+    world.graph.refuseTokensIssuedSoFar();
+    const ended = await call(world, 'post', CRON, { authorization: secretOf(world) });
+    expect(ended.body).toEqual({ data: { ...NONE, failed: 1 }, meta: {} });
+    // No run renews the subscription of an account without a grant, so it runs out: Graph lets
+    // go of it, and the stored time of its end is past.
+    world.graph.removeSubscription(old);
+    await world.mirror.syncStates.storeSubscriptionExpiry(accountId, old, new Date(Date.now() - 1000).toISOString());
+    const skipped = await call(world, 'post', CRON, { authorization: secretOf(world) });
+    expect(skipped.body).toEqual({ data: { ...NONE, skipped: 1 }, meta: {} });
+    expect(world.graph.subscriptions()).toEqual([]);
+
+    const again = await world.signIn();
+    await world.settled();
+
+    expect(again.accountId).toBe(accountId);
+    const held = world.graph.subscriptions().map((subscription) => String(subscription.id));
+    expect(held).toHaveLength(1);
+    expect(held).not.toContain(old);
+    const state = world.mirror.syncStates.rows().find((row) => row.account_id === accountId);
+    expect(state?.subscription_id).toBe(held[0]);
+    // A notification of the new subscription is taken, and the next run has one to renew.
+    const arrived = world.graph.addMessage('inbox-id', { id: 'after-the-sign-in', receivedDateTime: receivedAt(50) });
+    await call(world, 'post', WEBHOOK, { body: { value: [world.graph.notification(arrived, 'created')] } });
+    await world.settled();
+    expect((await call(world, 'get', `${MESSAGES}/after-the-sign-in`, { jwt })).status).toBe(200);
+    const next = await call(world, 'post', CRON, { authorization: secretOf(world) });
+    expect(next.body).toEqual({ data: COUNTS_OF_ONE, meta: {} });
+  });
+
   test('an account whose mailbox setup has not completed is counted skipped, beside one that is renewed', async () => {
     const { world } = await signedIn();
     const signedInOnly = await addAccount(world);
@@ -1855,6 +2033,28 @@ describe('settings that cannot be read (8.1)', () => {
       'FRONTEND_URL must be written in ASCII, without white space.',
       false,
     ],
+    // The reader of the variables refuses each of the next five by itself (8.1). Here every
+    // endpoint is asked with one of them, and none begins its work.
+    ['MICROSOFT_TENANT is not consumers', { MICROSOFT_TENANT: 'common' }, 'MICROSOFT_TENANT must be "consumers".', true],
+    [
+      'GRAPH_WEBHOOK_URL is no https address',
+      { GRAPH_WEBHOOK_URL: 'http://engine.example.com/webhook/graph' },
+      'GRAPH_WEBHOOK_URL must be an https address that ends in /webhook/graph.',
+      true,
+    ],
+    ['SUPABASE_URL is no address', { SUPABASE_URL: 'the-test-project' }, 'SUPABASE_URL must be an http or https address.', true],
+    [
+      'JWT_SECRET holds fewer than 32 bytes',
+      { JWT_SECRET: randomBytes(31).toString('base64') },
+      'JWT_SECRET must hold at least 32 bytes, in base64.',
+      true,
+    ],
+    [
+      'ENCRYPTION_KEY holds more than 32 bytes',
+      { ENCRYPTION_KEY: randomBytes(33).toString('base64') },
+      'ENCRYPTION_KEY must hold exactly 32 bytes, in base64.',
+      true,
+    ],
   ];
 
   // [name, method, path, body, whether it is an endpoint with a JWT]
@@ -1954,5 +2154,582 @@ describe('settings that cannot be read (8.1)', () => {
         expect(said).not.toContain(value);
       }
     }
+  });
+});
+
+// --- Every row of every error table of section 4 (C-2) ----------------------------------------
+
+/** A row of an error table of section 4, as CONTRACT.md has it. */
+interface TableRow {
+  /** The number of the endpoint's section, as `4.3`. */
+  section: string;
+  /** The method and the path that the heading of the section names. */
+  endpoint: string;
+  status: number;
+  code: string;
+}
+
+/**
+ * The rows of the error tables of section 4, read from CONTRACT.md. A row of an endpoint that
+ * answers in JSON begins with a status and a code. A row of the callback (4.1) begins with the
+ * code: the callback answers every failure of its table with a `302` to the UI, and the code is
+ * in the fragment of that address.
+ *
+ * A heading, a table or a row in a form that cannot be read here is an error. Passed over, it
+ * would leave the tests below saying that every row is answered while one is not.
+ */
+function errorTables(): TableRow[] {
+  const contract = textOf('CONTRACT.md').replace(/\r\n/g, '\n');
+  const sectionFour = contract.slice(contract.indexOf('\n## 4. '), contract.indexOf('\n## 5. '));
+  // Each endpoint has a part of its own. What stands before the first of them is their list.
+  const parts = sectionFour.split(/\n(?=### )/).slice(1);
+  return parts.flatMap((part) => {
+    const title = part.slice(0, part.indexOf('\n'));
+    const heading = /^### (4\.\d+) [^`]+`([A-Z]+ [^`]+)`$/.exec(title);
+    // The table of the errors is the last one of its part, and its first two lines are its head.
+    // Markdown takes a row without the bar at its start as well, so any line with a bar counts.
+    const errors = part.indexOf('\n**Typed errors');
+    const lines = part.slice(errors).split('\n').filter((line) => line.includes('|')).slice(2);
+    if (heading === null || errors === -1 || lines.length === 0) {
+      throw new Error(`No endpoint, or no error table, can be read from this part of CONTRACT.md: ${title}`);
+    }
+    const [, section, endpoint] = heading;
+    return lines.map((line) => {
+      const row = /^\| (?:(\d{3}) \| )?`([A-Z][A-Z0-9_]*)` \|/.exec(line);
+      if (row === null) {
+        throw new Error(`No code can be read from this row of ${section} in CONTRACT.md: ${line}`);
+      }
+      return { section, endpoint, status: row[1] === undefined ? 302 : Number(row[1]), code: row[2] };
+    });
+  });
+}
+
+/** The method and the paths of an endpoint as a heading names it, `{id}` being one segment. */
+const requestsTo = (endpoint: string): RegExp =>
+  new RegExp(`^${endpoint.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace('{id}', '[^/]+')}$`);
+
+/** An answer, and the request that it is the answer to. */
+interface Triggered {
+  method: Method;
+  path: string;
+  answer: Answer;
+}
+
+type Trigger = () => Promise<Triggered>;
+
+const ask = async (world: ApiWorld, method: Method, path: string, sent: Sent = {}): Promise<Triggered> => ({
+  method,
+  path,
+  answer: await call(world, method, path, sent),
+});
+
+const EVERY_STORE: Array<keyof Stores> = ['accounts', 'syncStates', 'folders', 'messages', 'deliveries'];
+
+/** A signed-in account whose Inbox holds the lunch, on stores that can be taken away. */
+interface Staged extends SignedIn {
+  /** The stores named here fail in every operation. */
+  away: Set<keyof Stores>;
+}
+
+async function staged(options: ApiWorldOptions = {}): Promise<Staged> {
+  const away = new Set<keyof Stores>();
+  const failing = <T extends object>(name: keyof Stores, store: T): T =>
+    new Proxy(store, {
+      get(target, property, receiver) {
+        const value: unknown = Reflect.get(target, property, receiver);
+        if (typeof value !== 'function') {
+          return value;
+        }
+        const operation = value as (...given: unknown[]) => unknown;
+        return (...given: unknown[]): unknown =>
+          away.has(name) ? Promise.reject(new Error('The database is away.')) : operation.apply(target, given);
+      },
+    });
+  const signed = await withTheLunch({
+    ...options,
+    stores: (stores) => ({
+      accounts: failing('accounts', stores.accounts),
+      syncStates: failing('syncStates', stores.syncStates),
+      folders: failing('folders', stores.folders),
+      messages: failing('messages', stores.messages),
+      deliveries: failing('deliveries', stores.deliveries),
+    }),
+  });
+  return { ...signed, away };
+}
+
+// What is made so before a request, for the rows that a request alone cannot cause.
+type Arrange = (stage: Staged) => void | Promise<void>;
+
+const needsNewSignIn: Arrange = async ({ world, accountId }) => {
+  const tokens = await world.accounts.getTokens(accountId);
+  expect(await world.accounts.markReauthRequired(accountId, tokens?.updatedAt ?? '')).toBe(true);
+};
+const storesAreAway: Arrange = ({ away }) => {
+  for (const name of EVERY_STORE) {
+    away.add(name);
+  }
+};
+const graphAnswers =
+  (status: number, code: string, headers?: Record<string, string>): Arrange =>
+  ({ world }) =>
+    world.graph.answerNext(status, graphError(code), headers);
+const graphIsOutOfReach: Arrange = ({ world }) => world.graph.failNext(new TypeError('fetch failed'));
+const mailboxIsOff: Arrange = ({ world }) => {
+  world.graph.mailboxEnabled = false;
+};
+
+/** A request of the signed-in user, sent after `arrange` has made the engine or Graph so. */
+const user =
+  (method: Method, path: string, body?: object, arrange: Arrange = () => undefined): Trigger =>
+  async () => {
+    const stage = await staged();
+    await arrange(stage);
+    return ask(stage.world, method, path, { jwt: stage.jwt, body });
+  };
+
+// Graph refuses the tokens that the engine holds, so the engine asks Microsoft for new ones (3.3).
+const grantHasEnded: Arrange = ({ world }) => {
+  world.microsoft.revokeGrant();
+  world.graph.refuseTokensIssuedSoFar();
+};
+const tokenEndpointIsDown: Arrange = ({ world }) => {
+  world.graph.refuseTokensIssuedSoFar();
+  world.microsoft.answerNext(503, refusal('temporarily_unavailable', 90033, 'A transient error has occurred.'));
+};
+const graphSaysNothing: Arrange = ({ world }) => world.graph.hangNext();
+const tokenEndpointSaysNothing: Arrange = ({ world }) => {
+  world.graph.refuseTokensIssuedSoFar();
+  world.microsoft.hangNext();
+};
+
+/** The request of a signed-in user while `silent` has Graph or the token endpoint say nothing. */
+const userKeptWaiting =
+  (method: Method, path: string, body: object, silent: Arrange): Trigger =>
+  async () => {
+    const stage = await staged();
+    await silent(stage);
+    // The ten seconds that the engine gives Graph and the token endpoint (3.4) pass in a moment,
+    // and a fake that answers does so sooner still. A wait of any other length stays as it is,
+    // so the server and supertest keep their own clocks.
+    const wait = globalThis.setTimeout;
+    const waits = jest.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      run: (...given: unknown[]) => void,
+      after?: number,
+      ...given: unknown[]
+    ) => wait(run, after === 10_000 ? 25 : after, ...given)) as unknown as typeof setTimeout);
+    const { graph, microsoft } = stage.world;
+    const sentSoFar = (): number => graph.requests.length + microsoft.requests.length;
+    const before = sentSoFar();
+
+    const triggered = await ask(stage.world, method, path, { jwt: stage.jwt, body });
+
+    // Each request had ten seconds of its own, the one to Graph and the one for new tokens.
+    const tenSeconds = waits.mock.calls.filter(([, after]) => after === 10_000);
+    expect(tenSeconds).toHaveLength(sentSoFar() - before);
+    return triggered;
+  };
+
+/** A request of another account of the same engine, which has a mirror of its own. */
+const anotherAccount =
+  (method: Method, path: string, body?: object): Trigger =>
+  async () => {
+    const stage = await staged();
+    const other = await addAccount(stage.world);
+    await fillMirror(stage.world, other, [storeTestFolder('their-folder')]);
+    return ask(stage.world, method, path, { jwt: stage.world.jwtFor(other), body });
+  };
+
+/** The rows that every endpoint with a JWT has. */
+const ofEveryEndpoint = (section: string, method: Method, path: string, body?: object): Row[] => [
+  [
+    `${section} 401 UNAUTHENTICATED`,
+    'no JWT is sent',
+    async () => ask((await staged()).world, method, path, { body }),
+  ],
+  [`${section} 401 REAUTH_REQUIRED`, 'the account is marked reauth_required', user(method, path, body, needsNewSignIn)],
+  [`${section} 500 INTERNAL_ERROR`, 'the store cannot be reached', user(method, path, body, storesAreAway)],
+];
+
+/** The rows of the two endpoints that ask Graph while the UI waits (4.3, 4.4). */
+const ofGraph = (section: string, method: Method, path: string, body: object, rejectedAs: string): Row[] => [
+  [`${section} 400 PROVIDER_REJECTED`, 'Graph answers 400', user(method, path, body, graphAnswers(400, rejectedAs))],
+  [
+    `${section} 403 PROVIDER_FORBIDDEN`,
+    'Graph answers 403',
+    user(method, path, body, graphAnswers(403, 'ErrorAccessDenied')),
+  ],
+  [`${section} 403 MAILBOX_NOT_AVAILABLE`, 'Graph reports the mailbox as unusable', user(method, path, body, mailboxIsOff)],
+  [
+    `${section} 429 RATE_LIMITED`,
+    'Graph answers 429',
+    user(method, path, body, graphAnswers(429, 'ApplicationThrottled', { 'retry-after': '30' })),
+  ],
+  [
+    `${section} 502 PROVIDER_UNAVAILABLE`,
+    'Graph answers 503',
+    user(method, path, body, graphAnswers(503, 'ServiceUnavailable')),
+  ],
+  [`${section} 502 PROVIDER_UNAVAILABLE`, 'Graph cannot be reached', user(method, path, body, graphIsOutOfReach)],
+  // The row of 4.3 and that of 4.4 name Graph alone. 3.3 and 3.5 give the same code to the token
+  // endpoint, which the engine asks when Graph refuses the tokens it holds. Microsoft gets ten
+  // seconds too, and its silence is a `502`, where Graph's is a `504`.
+  [
+    `${section} 502 PROVIDER_UNAVAILABLE`,
+    'Microsoft cannot issue new tokens',
+    user(method, path, body, tokenEndpointIsDown),
+  ],
+  [
+    `${section} 502 PROVIDER_UNAVAILABLE`,
+    'Microsoft does not answer the request for new tokens in 10 seconds',
+    userKeptWaiting(method, path, body, tokenEndpointSaysNothing),
+  ],
+  // The second half of the row: the account becomes `reauth_required` during the request.
+  [
+    `${section} 401 REAUTH_REQUIRED`,
+    'Microsoft ends the grant during the request',
+    user(method, path, body, grantHasEnded),
+  ],
+  [
+    `${section} 504 PROVIDER_TIMEOUT`,
+    'Graph does not answer in 10 seconds',
+    userKeptWaiting(method, path, body, graphSaysNothing),
+  ],
+];
+
+/** What Microsoft gave the browser for a sign-in attempt. */
+interface Attempt {
+  code: string;
+  state: string;
+}
+
+/** Where a browser that comes back from Microsoft differs from one whose sign-in goes well. */
+interface ComingBack {
+  /** Makes Microsoft or Graph so, before the browser is back. */
+  arrange?: (world: ApiWorld) => void;
+  /** The query of the callback, made of what Microsoft gave the browser. */
+  query?: (attempt: Attempt) => Record<string, string>;
+  /** The cookie that the browser sends, made of the one that the login route set. Null: none. */
+  cookie?: (set: string) => string | null;
+  options?: ApiWorldOptions;
+}
+
+/**
+ * A browser that comes back from Microsoft: the login route began the attempt, and the callback
+ * is asked with the cookie of the attempt, the code and the state, but for what `differs`.
+ */
+const browserComesBack =
+  (differs: ComingBack = {}): Trigger =>
+  async () => {
+    const world = createApiWorld(differs.options);
+    const started = await call(world, 'get', LOGIN_PATH);
+    const set = cookieSetBy(started);
+    const { code, state } = world.microsoft.authorize(String(started.headers.location));
+    differs.arrange?.(world);
+    const attempt = { code, state: state ?? '' };
+    const query = new URLSearchParams(differs.query === undefined ? attempt : differs.query(attempt)).toString();
+    const cookie = differs.cookie === undefined ? set : differs.cookie(set);
+    return ask(world, 'get', `${CALLBACK_PATH}?${query}`, { headers: cookie === null ? {} : { Cookie: cookie } });
+  };
+
+/** The cookie with the first character of its signature changed. */
+const withAnotherSignature = (cookie: string): string => {
+  const signature = cookie.lastIndexOf('.') + 1;
+  return `${cookie.slice(0, signature)}${cookie[signature] === 'A' ? 'B' : 'A'}${cookie.slice(signature + 1)}`;
+};
+
+/** A notification for the lunch, delivered while the stores named are away. */
+const delivered =
+  (stores: Array<keyof Stores>): Trigger =>
+  async () => {
+    const stage = await staged();
+    const item = stage.world.graph.notification(ID);
+    for (const name of stores) {
+      stage.away.add(name);
+    }
+    return ask(stage.world, 'post', WEBHOOK, { body: { value: [item] } });
+  };
+
+const ONE_MB = 1024 * 1024;
+const NO_SUCH_MESSAGE = `${MESSAGES}/no-such-message`;
+
+/** [the row: its section, its status and its code; what causes it here; the request] */
+type Row = [row: string, when: string, send: Trigger];
+
+const TRIGGERS: Row[] = [
+  // 4.1: every code of the callback arrives in the fragment of a redirect to the UI.
+  [
+    '4.1 302 OAUTH_STATE_INVALID',
+    'the state is not that of the attempt',
+    browserComesBack({ query: ({ code, state }) => ({ code, state: `${state}x` }) }),
+  ],
+  ['4.1 302 OAUTH_STATE_INVALID', 'no state comes back', browserComesBack({ query: ({ code }) => ({ code }) })],
+  ['4.1 302 OAUTH_STATE_INVALID', 'the browser sends no cookie', browserComesBack({ cookie: () => null })],
+  [
+    '4.1 302 OAUTH_STATE_INVALID',
+    'the cookie was changed after the login route signed it',
+    browserComesBack({ cookie: withAnotherSignature }),
+  ],
+  [
+    '4.1 302 OAUTH_ACCESS_DENIED',
+    'the user declined at Microsoft',
+    browserComesBack({
+      query: ({ state }) => ({ error: 'access_denied', error_description: 'The user declined.', state }),
+    }),
+  ],
+  [
+    '4.1 302 OAUTH_PROVIDER_ERROR',
+    'Microsoft sent another error',
+    browserComesBack({ query: ({ state }) => ({ error: 'server_error', state }) }),
+  ],
+  [
+    '4.1 302 OAUTH_PROVIDER_ERROR',
+    'neither a code nor an error comes back',
+    browserComesBack({ query: ({ state }) => ({ state }) }),
+  ],
+  [
+    '4.1 302 OAUTH_CODE_EXCHANGE_FAILED',
+    'Microsoft refuses the code',
+    browserComesBack({
+      arrange: (world) => world.microsoft.answerNext(400, refusal('invalid_grant', 70008, 'The code has expired.')),
+    }),
+  ],
+  [
+    '4.1 302 OAUTH_CODE_EXCHANGE_FAILED',
+    'the token endpoint cannot be reached',
+    browserComesBack({ arrange: (world) => world.microsoft.failNext(new TypeError('fetch failed')) }),
+  ],
+  [
+    '4.1 302 OAUTH_INSUFFICIENT_SCOPE',
+    'Mail.Send was not granted',
+    browserComesBack({
+      arrange: (world) => {
+        world.microsoft.scope = 'openid profile email Mail.Read Mail.ReadWrite';
+      },
+    }),
+  ],
+  [
+    '4.1 302 OAUTH_INSUFFICIENT_SCOPE',
+    'Mail.ReadWrite was not granted',
+    browserComesBack({
+      arrange: (world) => {
+        world.microsoft.scope = 'openid profile email Mail.Read Mail.Send';
+      },
+    }),
+  ],
+  [
+    '4.1 302 ACCOUNT_NOT_ALLOWED',
+    'the account is not on the allowlist',
+    browserComesBack({ options: { env: { ALLOWED_EMAILS: 'somebody-else@example.com' } } }),
+  ],
+  [
+    '4.1 302 MAILBOX_NOT_AVAILABLE',
+    'Graph cannot use the mailbox',
+    browserComesBack({
+      arrange: (world) => {
+        world.graph.mailboxEnabled = false;
+      },
+    }),
+  ],
+  [
+    '4.1 302 SYNC_SETUP_FAILED',
+    'the folders of the mailbox cannot be loaded',
+    browserComesBack({
+      arrange: (world) => {
+        world.graph.intercept((asked) =>
+          asked.path === '/v1.0/me/mailFolders/delta'
+            ? { status: 403, body: graphError('ErrorAccessDenied') }
+            : undefined,
+        );
+      },
+    }),
+  ],
+  [
+    '4.1 302 SYNC_SETUP_FAILED',
+    'Microsoft cannot reach the webhook',
+    browserComesBack({
+      arrange: (world) => {
+        world.graph.webhook = async () => {
+          throw new TypeError('fetch failed');
+        };
+      },
+    }),
+  ],
+  [
+    '4.1 302 SYNC_SETUP_FAILED',
+    'the account cannot be stored',
+    browserComesBack({
+      options: {
+        stores: (stores) => ({
+          ...stores,
+          accounts: {
+            ...stores.accounts,
+            saveSignIn: async () => {
+              throw new Error('The store could not be written.');
+            },
+          },
+        }),
+      },
+    }),
+  ],
+
+  // 4.2
+  ['4.2 400 VALIDATION_ERROR', 'pageSize is out of range', user('get', `${MESSAGES}?pageSize=0`)],
+  ['4.2 400 VALIDATION_ERROR', 'the cursor cannot be read', user('get', `${MESSAGES}?cursor=not-a-cursor`)],
+  ['4.2 400 VALIDATION_ERROR', 'folderId is empty', user('get', `${MESSAGES}?folderId=`)],
+  ...ofEveryEndpoint('4.2', 'get', MESSAGES),
+  [
+    '4.2 404 FOLDER_NOT_FOUND',
+    'folderId is no folder of the account',
+    user('get', `${MESSAGES}?folderId=no-such-folder`),
+  ],
+  [
+    '4.2 404 FOLDER_NOT_FOUND',
+    'folderId is a folder of another account',
+    anotherAccount('get', `${MESSAGES}?folderId=inbox-id`),
+  ],
+
+  // 4.3
+  ['4.3 400 VALIDATION_ERROR', 'the body names nobody to send to', user('post', MESSAGES, { ...LUNCH, toRecipients: [] })],
+  ...ofEveryEndpoint('4.3', 'post', MESSAGES, LUNCH),
+  ...ofGraph('4.3', 'post', MESSAGES, LUNCH, 'ErrorInvalidRecipients'),
+  [
+    '4.3 413 PAYLOAD_TOO_LARGE',
+    'the body is over 1 MB',
+    user('post', MESSAGES, { ...LUNCH, body: { contentType: 'text', content: 'x'.repeat(ONE_MB) } }),
+  ],
+  [
+    '4.3 413 PAYLOAD_TOO_LARGE',
+    'Graph answers 413',
+    user('post', MESSAGES, LUNCH, graphAnswers(413, 'ErrorMessageSizeExceeded')),
+  ],
+
+  // 4.4
+  ['4.4 400 VALIDATION_ERROR', 'isRead is no boolean', user('patch', ONE_MESSAGE, { isRead: 'yes' })],
+  ...ofEveryEndpoint('4.4', 'patch', ONE_MESSAGE, { isRead: true }),
+  ...ofGraph('4.4', 'patch', ONE_MESSAGE, { isRead: true }, 'ErrorInvalidRequest'),
+  ['4.4 404 MESSAGE_NOT_FOUND', 'the mirror has no such message', user('patch', NO_SUCH_MESSAGE, { isRead: true })],
+  [
+    '4.4 404 MESSAGE_NOT_FOUND',
+    'the id is a message of another account',
+    anotherAccount('patch', ONE_MESSAGE, { isRead: true }),
+  ],
+  [
+    '4.4 404 MESSAGE_NOT_FOUND',
+    'Graph answers 404',
+    user('patch', ONE_MESSAGE, { isRead: true }, graphAnswers(404, 'ErrorItemNotFound')),
+  ],
+
+  // 4.5
+  [
+    '4.5 500 INTERNAL_ERROR',
+    'a variable of the engine is missing',
+    async () => ask(createApiWorld({ env: { ENCRYPTION_KEY: undefined } }), 'get', LOGIN_PATH),
+  ],
+
+  // 4.6
+  ...ofEveryEndpoint('4.6', 'get', ONE_MESSAGE),
+  ['4.6 404 MESSAGE_NOT_FOUND', 'the mirror has no such message', user('get', NO_SUCH_MESSAGE)],
+  ['4.6 404 MESSAGE_NOT_FOUND', 'the id is a message of another account', anotherAccount('get', ONE_MESSAGE)],
+
+  // 4.7
+  ['4.7 400 VALIDATION_ERROR', 'pageSize is out of range', user('get', `${FOLDERS}?pageSize=0`)],
+  ['4.7 400 VALIDATION_ERROR', 'the cursor cannot be read', user('get', `${FOLDERS}?cursor=not-a-cursor`)],
+  ...ofEveryEndpoint('4.7', 'get', FOLDERS),
+
+  // 4.8
+  [
+    '4.8 400 VALIDATION_ERROR',
+    'the body is not JSON',
+    async () => ask(createApiWorld(), 'post', WEBHOOK, { text: '{ "value": [' }),
+  ],
+  [
+    '4.8 400 VALIDATION_ERROR',
+    'the body has no value array',
+    async () => ask(createApiWorld(), 'post', WEBHOOK, { body: { value: 'none' } }),
+  ],
+  ['4.8 500 INTERNAL_ERROR', 'the clientState cannot be checked', delivered(['syncStates'])],
+  ['4.8 500 INTERNAL_ERROR', 'the delivery cannot be noted', delivered(['deliveries'])],
+
+  // 4.9
+  [
+    '4.9 401 UNAUTHENTICATED',
+    'no Authorization header is sent',
+    async () => ask((await staged()).world, 'post', CRON),
+  ],
+  [
+    '4.9 401 UNAUTHENTICATED',
+    'the header carries another secret',
+    async () => ask((await staged()).world, 'post', CRON, { authorization: 'Bearer not-the-secret-of-the-engine' }),
+  ],
+  [
+    '4.9 500 INTERNAL_ERROR',
+    'the store cannot be reached',
+    async () => {
+      const stage = await staged();
+      await storesAreAway(stage);
+      return ask(stage.world, 'post', CRON, { authorization: `Bearer ${stage.world.env.CRON_SECRET}` });
+    },
+  ],
+];
+
+describe('every row of every error table of section 4 is answered over HTTP (C-2)', () => {
+  const keyOf = ({ section, status, code }: TableRow): string => `${section} ${status} ${code}`;
+
+  test('CONTRACT.md has an error table for each of its nine endpoints', () => {
+    const tables = errorTables();
+
+    expect([...new Set(tables.map((row) => `${row.section} ${row.endpoint}`))]).toEqual([
+      '4.1 GET /api/v1/auth/microsoft/callback',
+      '4.2 GET /api/v1/messages',
+      '4.3 POST /api/v1/messages',
+      '4.4 PATCH /api/v1/messages/{id}',
+      '4.5 GET /api/v1/auth/microsoft/login',
+      '4.6 GET /api/v1/messages/{id}',
+      '4.7 GET /api/v1/folders',
+      '4.8 POST /webhook/graph',
+      '4.9 POST /api/cron/maintenance',
+    ]);
+    // No table has a row twice.
+    expect(new Set(tables.map(keyOf)).size).toBe(tables.length);
+  });
+
+  test('the requests below cause every row of those tables, and no row that they do not have', () => {
+    expect([...new Set(TRIGGERS.map(([row]) => row))].sort()).toEqual(errorTables().map(keyOf).sort());
+  });
+
+  test.each(TRIGGERS)('%s, when %s', async (row, _when, send) => {
+    const [section, status, code] = row.split(' ');
+
+    const { method, path, answer } = await send();
+
+    // The request went to the endpoint in whose table the row is.
+    const endpoint = errorTables().find((one) => one.section === section)?.endpoint ?? '';
+    expect(`${method.toUpperCase()} ${path.split('?')[0]}`).toMatch(requestsTo(endpoint));
+    if (section === '4.1') {
+      // The callback sends the browser on to the UI, with the code in the fragment (4.1).
+      expect([answer.status, answer.headers.location]).toEqual([302, `${TEST_FRONTEND_URL}#error=${code}`]);
+    } else {
+      expectFailure(answer, Number(status), code);
+    }
+    if (code === 'RATE_LIMITED') {
+      // Copied from Graph's answer, for the UI to wait by (3.4).
+      expect(answer.headers['retry-after']).toBe('30');
+    }
+  });
+
+  // 3.5 gives this code to every request body over 1 MB, and the handler reads the body itself
+  // (8.5). The table of 4.4 has no row for it.
+  test('a mark-as-read whose body is over 1 MB is answered 413 PAYLOAD_TOO_LARGE as well (3.5)', async () => {
+    const { world, jwt } = await withTheLunch();
+    const sentToGraph = world.graph.requests.length;
+
+    const answer = await call(world, 'patch', ONE_MESSAGE, {
+      jwt,
+      body: { isRead: true, more: 'x'.repeat(ONE_MB) },
+    });
+
+    expectFailure(answer, 413, 'PAYLOAD_TOO_LARGE');
+    expect(world.graph.requests).toHaveLength(sentToGraph);
   });
 });

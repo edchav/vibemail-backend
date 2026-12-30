@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { SyncMailbox } from '../../src/sync';
 import { MESSAGE_ID_MAX_LENGTH } from '../../src/webhook/graph';
 import type { GraphWebhookOptions } from '../../src/webhook/graph';
+import { createApiWorld } from '../helpers/api-world';
 import { GRAPH_ERROR_TEXT, graphError } from '../helpers/fake-graph';
 import type { FakeGraph, GraphRequest } from '../helpers/fake-graph';
 import {
@@ -184,6 +185,104 @@ describe('a change notification (5.8)', () => {
     },
   );
 
+  describe('whatever else it holds (4.8 form 2)', () => {
+    type Item = Record<string, unknown>;
+
+    /** The id of the message that an item names. */
+    const messageIn = (item: Item): unknown => (item.resourceData as Item).id;
+
+    // The fake's notification() gives every item all that Graph sends. In these, what the engine
+    // does not use is left out or says something else.
+    test.each<[string, (item: Item) => Item]>([
+      ['no changeType', ({ changeType: _left, ...rest }) => rest],
+      [
+        'a changeType that the engine has no name for',
+        (item) => ({ ...item, changeType: 'somethingNew' }),
+      ],
+      [
+        'no resource, no subscriptionExpirationDateTime and no tenantId',
+        ({
+          resource: _resource,
+          subscriptionExpirationDateTime: _expiry,
+          tenantId: _tenant,
+          ...rest
+        }) => rest,
+      ],
+      [
+        'no other property at all',
+        (item) => ({
+          subscriptionId: item.subscriptionId,
+          clientState: item.clientState,
+          resourceData: { id: messageIn(item) },
+        }),
+      ],
+      [
+        'properties that nobody knows',
+        (item) => ({
+          ...item,
+          somethingNew: { of: 'Microsoft' },
+          resourceData: { ...(item.resourceData as Item), somethingElse: ['of', 'Microsoft'] },
+        }),
+      ],
+      [
+        'an expiry that has passed, another tenant and the resource of another message',
+        (item) => ({
+          ...item,
+          subscriptionExpirationDateTime: '2020-01-01T00:00:00.0000000+00:00',
+          tenantId: '00000000-0000-4000-8000-000000000000',
+          resource: `Users/someone-else/Messages/${inbox[0]}`,
+        }),
+      ],
+      [
+        'values of another kind in what the engine does not use',
+        (item) => ({
+          ...item,
+          changeType: 7,
+          resource: null,
+          subscriptionExpirationDateTime: ['never'],
+          tenantId: { of: 'nobody' },
+          resourceData: {
+            '@odata.type': 7,
+            '@odata.id': null,
+            '@odata.etag': [],
+            id: messageIn(item),
+          },
+        }),
+      ],
+    ])(
+      'is applied by its subscriptionId, its clientState and resourceData.id alone: %s',
+      async (_what, spoil) => {
+        const [arrived] = addMail(graph, 'inbox-id', 1, 6);
+        const gone = inbox[4];
+        const items = [
+          graph.notification(arrived, 'created'),
+          graph.notification(gone, 'deleted'),
+        ].map(spoil);
+        graph.removeMessage(gone);
+        expect(look.mirroredIn('inbox-id')).toEqual(inbox);
+        const before = graph.requests.length;
+        const expiry = look.state().subscription_expires_at;
+
+        await deliver(...items);
+
+        // Each id is applied like any other (5.7): the message that Graph has is stored, and
+        // the row of the one that Graph no longer has is removed.
+        expect(look.mirroredIn('inbox-id')).toEqual([...inbox.slice(0, 4), arrived]);
+        // One fetch for each, and nothing else. An item that was dropped would not be fetched.
+        // One that counted as naming no message would be logged as a step that failed and left
+        // to a catch-up, which begins with a renewal.
+        expect(graph.requests.slice(before).map(methodAndPath).sort()).toEqual(
+          [fetchOf(arrived), fetchOf(gone)].sort(),
+        );
+        expect(look.state().catch_up_requested_at).toBeNull();
+        // The expiry is the one that Graph gave to the engine's own request (5.4).
+        expect(look.state().subscription_expires_at).toBe(expiry);
+        expect(world.deliveries.rows()).toEqual([]);
+        expect(world.logged).toEqual([]);
+      },
+    );
+  });
+
   it('removes a message that is now in a folder that is not synced, and stores none that arrives there (T3.4)', async () => {
     const [deleted, drafted, other] = [inbox[4], inbox[3], inbox[2]];
     graph.moveMessage(deleted, 'deleteditems-id');
@@ -232,6 +331,70 @@ describe('a change notification (5.8)', () => {
 
     expect(messageFetches(graph, before).sort()).toEqual([other, id]);
     expect(look.row(id)?.is_read).toBe(true);
+  });
+
+  it('applies the id of every item, however many the delivery holds', async () => {
+    const arrived = addMail(graph, 'inbox-id', 600, 6);
+
+    await deliver(...arrived.map((id) => graph.notification(id, 'created')));
+
+    expect(look.mirroredIn('inbox-id')).toEqual([...inbox, ...arrived]);
+    expect(look.state().catch_up_requested_at).toBeNull();
+    expect(world.logged).toEqual([]);
+  });
+
+  it('is checked against what the store holds when it comes, and not against what an earlier delivery found (4.8)', async () => {
+    const { syncStates } = world.mirror;
+    const { accountId } = first;
+    const state = look.state();
+    const subscriptionId = storedSubscription(look);
+    const [known, unknown, again] = addMail(graph, 'inbox-id', 3, 6);
+    await deliver(graph.notification(known, 'created'));
+    expect(look.row(known)).toBeDefined();
+
+    // The store does not have the subscription any more, as after subscriptionRemoved.
+    await syncStates.clearSubscription(accountId, subscriptionId);
+    const before = graph.requests.length;
+    await deliver(graph.notification(unknown, 'created'));
+    expect(graph.requests).toHaveLength(before);
+
+    // It has it, as when the first notification comes before a new subscription is stored.
+    await syncStates.storeSubscription(accountId, {
+      subscriptionId,
+      expiresAt: state.subscription_expires_at ?? '',
+      clientStateHash: state.client_state_hash ?? '',
+      replaces: [],
+      now: new Date().toISOString(),
+    });
+    await deliver(graph.notification(again, 'created'));
+    expect(look.row(again)).toBeDefined();
+  });
+
+  // Applying an id twice changes nothing (5.10, step 3), so the engine keeps no record of the
+  // deliveries that it has handled.
+  it('that is delivered twice leaves the mirror as the first delivery left it', async () => {
+    const [updated, deleted] = [inbox[4], inbox[3]];
+    graph.changeMessage(updated, { isRead: true });
+    graph.removeMessage(deleted);
+    const [arrived] = addMail(graph, 'inbox-id', 1, 6);
+    const items = [
+      graph.notification(arrived, 'created'),
+      graph.notification(updated, 'updated'),
+      graph.notification(deleted, 'deleted'),
+    ];
+    // Everything but the moment of the fetch, which each delivery sets anew (5.12).
+    const mirror = (): unknown[] =>
+      look.mirrored().map((id) => ({ ...look.row(id), fetched_at: null }));
+    await deliver(...items);
+    const once = mirror();
+    expect(look.mirroredIn('inbox-id')).toEqual([...inbox.slice(0, 3), updated, arrived]);
+    expect(look.row(updated)?.is_read).toBe(true);
+
+    await deliver(...items);
+
+    expect(mirror()).toEqual(once);
+    expect(look.state().catch_up_requested_at).toBeNull();
+    expect(world.logged).toEqual([]);
   });
 
   it('has no more than four requests to Graph under way for an account (3.4)', async () => {
@@ -355,6 +518,8 @@ describe('a change notification (5.8)', () => {
         { ...item, resourceData: { id: '' } },
         { ...item, resourceData: { id: '..' } },
         { ...item, resourceData: { id: '\ud83d' } },
+        // Its fetch says nothing about the message that the others left out.
+        graph.notification(inbox[3], 'updated'),
       );
 
       // One catch-up finds out what changed, and one line says so: a delivery can hold
@@ -553,6 +718,38 @@ describe('an account that cannot be synced now (5.8)', () => {
     expect(world.deliveries.rows()).toEqual([]);
     expect(world.logged).toEqual([]);
   });
+
+  test.each(['subscriptionRemoved', 'reauthorizationRequired'])(
+    'is still in mailbox setup when Graph sends %s: the event is handled as for any account (5.9)',
+    async (event) => {
+      const { second } = world;
+      const inSecond = lookInto(second);
+      addMail(second.graph, 'inbox-id', 3);
+      // The first sign-in of the second account has its subscription, and waits for its baseline.
+      const held = second.graph.holdFirst(isBaseline);
+      const setup = second.sync().setUpMailbox();
+      await held.arrived;
+      const old = storedSubscription(inSecond);
+      const item = second.graph.lifecycleEvent(event);
+      const isRemoved = event === 'subscriptionRemoved';
+      if (isRemoved) {
+        second.graph.removeSubscription(old);
+      }
+      const before = second.graph.requests.length;
+
+      await deliver(item);
+      const sent = subscriptionRequests(second.graph, before);
+      held.release();
+      await setup;
+
+      expect(sent).toEqual([isRemoved ? `POST ${SUBSCRIPTIONS}` : `PATCH ${SUBSCRIPTIONS}/${old}`]);
+      // The store names the one subscription that Graph holds.
+      expect(second.graph.subscriptions().map((subscription) => subscription.id)).toEqual([
+        storedSubscription(inSecond),
+      ]);
+      expect(world.logged).toEqual([]);
+    },
+  );
 
   it('is still in mailbox setup: its items are applied the same way', async () => {
     const { second } = world;
@@ -774,6 +971,19 @@ describe('a lifecycle event (5.9)', () => {
     expect(world.logged).toEqual([]);
   });
 
+  it('missed runs a catch-up each time, however shortly after the last one', async () => {
+    for (const id of [inbox[3], inbox[4]]) {
+      graph.changeMessage(id, { isRead: true });
+
+      await deliver(graph.lifecycleEvent('missed'));
+
+      // No notification has told the engine of the change, and none will.
+      expect(look.row(id)?.is_read).toBe(true);
+      expect(look.state().catch_up_requested_at).toBeNull();
+    }
+    expect(world.logged).toEqual([]);
+  });
+
   it('a delivery that has renewed the subscription leaves the renewal out of its catch-up (T3.18)', async () => {
     const id = storedSubscription(look);
     const before = graph.requests.length;
@@ -817,6 +1027,62 @@ describe('a lifecycle event (5.9)', () => {
     ]);
   });
 
+  it('subscriptionRemoved leads to a new subscription also when the store takes a moment to clear the old one (T3.8)', async () => {
+    // A database is reached over a network. The store in memory has done its work before the
+    // engine goes on, so it hides a write that the engine does not wait for.
+    await start((options) => ({
+      ...options,
+      syncStates: {
+        ...options.syncStates,
+        clearSubscription: async (accountId, subscriptionId) => {
+          await pause(5);
+          await options.syncStates.clearSubscription(accountId, subscriptionId);
+        },
+      },
+    }));
+    const old = storedSubscription(look);
+    const item = graph.lifecycleEvent('subscriptionRemoved');
+    graph.removeSubscription(old);
+
+    await deliver(item);
+
+    const fresh = storedSubscription(look);
+    expect(fresh).not.toBe(old);
+    expect(graph.subscriptions().map((subscription) => subscription.id)).toEqual([fresh]);
+    expect(world.logged).toEqual([]);
+  });
+
+  it('subscriptionRemoved is not lost when the store cannot clear the old subscription once (5.9)', async () => {
+    let fails = false;
+    await start((options) => ({
+      ...options,
+      syncStates: {
+        ...options.syncStates,
+        clearSubscription: async (accountId, subscriptionId) => {
+          if (fails) {
+            fails = false;
+            throw new Error('The database is away.');
+          }
+          await options.syncStates.clearSubscription(accountId, subscriptionId);
+        },
+      },
+    }));
+    const item = graph.lifecycleEvent('subscriptionRemoved');
+    graph.removeSubscription(storedSubscription(look));
+    fails = true;
+
+    await deliver(item);
+
+    // Graph sends nothing for the old one any more, however late its expiry is. The account has
+    // one that Graph holds, or something says that there is work left.
+    const stored = look.state().subscription_id;
+    expect([
+      graph.subscriptions().some((subscription) => subscription.id === stored),
+      world.deliveries.rows().length > 0,
+      look.state().catch_up_requested_at !== null,
+    ]).toContain(true);
+  });
+
   it('a new subscription that cannot be created is left to a catch-up (5.9)', async () => {
     const old = storedSubscription(look);
     const item = graph.lifecycleEvent('subscriptionRemoved');
@@ -858,6 +1124,18 @@ describe('a lifecycle event (5.9)', () => {
         event: 'webhook-lifecycle-ignored',
         fields: { accountId: first.accountId, ignored: 1, lifecycleEvent: 'somethingNew' },
       },
+    ]);
+  });
+
+  it('logs an event it does not know at every delivery that brings one', async () => {
+    const item = { ...graph.lifecycleEvent('missed'), lifecycleEvent: 'somethingNew' };
+
+    await deliver(item);
+    await deliver(item);
+
+    expect(world.logged.map((line) => line.event)).toEqual([
+      'webhook-lifecycle-ignored',
+      'webhook-lifecycle-ignored',
     ]);
   });
 
@@ -1287,6 +1565,13 @@ describe('the row of a delivery, and its catch-up (4.8 step 5)', () => {
     await expect(world.handedOver[0]).resolves.toBeUndefined();
     expect(world.logged.length).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(world.logged)).toContain('The database is away.');
+    // Microsoft does not send the delivery again. Its message is in the mirror, or something
+    // says that there is work left: the row of the delivery, or a catch-up that is requested.
+    expect([
+      look.row(id) !== undefined,
+      world.deliveries.rows().length > 0,
+      look.state().catch_up_requested_at !== null,
+    ]).toContain(true);
   });
 
   it('of two deliveries at the same moment one runs the catch-up, and what the other requested stays requested (T3.12)', async () => {
@@ -1527,6 +1812,54 @@ describe('two accounts in one delivery (C-4)', () => {
         fields: { accountId: second.accountId, ignored: 2, lifecycleEvent: 'somethingElse' },
       },
     ]);
+  });
+
+  // The tests above give each account a provider of its own. The engine has one provider for all of
+  // them, and handles the accounts of a delivery side by side.
+  it('through the handlers of the engine, each account of a delivery is asked for with its own access token (3.3, C-4)', async () => {
+    const engine = createApiWorld();
+    const [ofFirst, ofSecond] = addMail(engine.graph, 'inbox-id', 2);
+    await engine.signIn();
+    await engine.settled();
+    const forTheFirst = engine.graph.notification(ofFirst, 'updated');
+    engine.microsoft.user = {
+      oid: randomUUID(),
+      email: 'kim@example.com',
+      preferredUsername: 'kim@example.com',
+      name: 'Kim',
+    };
+    await engine.signIn();
+    await engine.settled();
+    const [newest] = engine.graph.subscriptions().slice(-1);
+    const forTheSecond = engine.graph.notification(ofSecond, 'updated', newest.id);
+    expect(forTheSecond.subscriptionId).not.toBe(forTheFirst.subscriptionId);
+    const before = engine.graph.requests.length;
+
+    const answer = await engine.call(engine.handlers.webhook, 'POST', '/webhook/graph', {
+      body: { value: [forTheFirst, forTheSecond] },
+    });
+    await engine.settled();
+
+    expect(answer.status).toBe(202);
+    const askedWith = (id: string): Array<string | undefined> => {
+      const requests = engine.graph.requests.slice(before).filter((request) => methodAndPath(request) === fetchOf(id));
+      return [...new Set(requests.map((request) => request.headers.authorization))];
+    };
+    const tokens = engine.microsoft.issued.map((issued) => `Bearer ${issued.accessToken}`);
+    expect(tokens).toHaveLength(2);
+    expect([askedWith(ofFirst), askedWith(ofSecond)]).toEqual([[tokens[0]], [tokens[1]]]);
+  });
+
+  it('runs the catch-up of each account that missed something (5.9, 5.10)', async () => {
+    const [missed] = addMail(graph, 'inbox-id', 1, 6);
+    expect(addMail(second.graph, 'inbox-id', 1, 6)).toEqual([missed]);
+
+    await deliver(graph.lifecycleEvent('missed'), second.graph.lifecycleEvent('missed'));
+
+    for (const account of [look, inSecond]) {
+      expect(account.row(missed)).toMatchObject({ id: missed, parent_folder_id: 'inbox-id' });
+      expect(account.state().catch_up_requested_at).toBeNull();
+    }
   });
 
   it("removes one account's subscription without touching the other's", async () => {

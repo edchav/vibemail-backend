@@ -1,3 +1,4 @@
+import type { FolderStore } from '../../src/db/folders';
 import { createSync } from '../../src/sync';
 import type { CatchUpResult, SyncFailure } from '../../src/sync';
 import { ProviderError } from '../../src/types/provider';
@@ -254,6 +255,9 @@ describe('the catch-up after the first sign-in (5.3, 5.10)', () => {
 
   it('does the Inbox first', async () => {
     const { graph } = world;
+    // The Inbox goes by its well-known name (5.1). What it is called depends on the language (4.7).
+    graph.changeFolder('inbox-id', { displayName: 'Bandeja de entrada' });
+    graph.changeFolder('archive-id', { displayName: 'Inbox' });
     addMail(graph, 'inbox-id', 3);
     addMail(graph, 'archive-id', 3);
     await world.sync().setUpMailbox();
@@ -495,6 +499,60 @@ describe('once the mailbox is loaded', () => {
       expect(look.folder('inbox-id').delta_link).toBe(graph.lastLink('delta', 'inbox-id'));
     });
 
+    it.each([
+      ['the folders', (request: GraphRequest) => request.path === FOLDER_TREE],
+      ['the baseline of a new folder', isBaseline],
+      [
+        'the changes to a folder',
+        (request: GraphRequest) => isDeltaRound(request) && folderIn(request) === 'receipts',
+      ],
+    ])('reads on after a page without an entry in the listing of %s', async (_what, isListing) => {
+      const { graph } = world;
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const inTravel = addMail(graph, 'travel', 3);
+      graph.changeMessage(receipts[0], { isRead: true });
+      // The listing starts with a page that has no entry, and a link to the next page. In the case
+      // of the baseline, a message arrives at that moment: only the next page has it.
+      let emptyPages = 0;
+      graph.intercept((request) => {
+        if (!isListing(request) || emptyPages > 0) {
+          return undefined;
+        }
+        emptyPages += 1;
+        if (isBaseline(request)) {
+          inTravel.push(...addMail(graph, 'travel', 1, 4));
+        }
+        return { status: 200, body: { value: [], '@odata.nextLink': `${request.url}&page=2` } };
+      });
+      await requestCatchUp(world);
+
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+
+      expect(emptyPages).toBe(1);
+      expect(look.row(receipts[0])?.is_read).toBe(true);
+      expect(look.mirroredIn('travel')).toEqual(inTravel);
+      expect(look.state().folders_delta_link).toBe(graph.lastLink('delta', 'folders'));
+      for (const id of ['receipts', 'travel']) {
+        expect(look.folder(id).delta_link).toBe(graph.lastLink('delta', id));
+      }
+    });
+
+    it('keeps its old link until the last entry is applied', async () => {
+      const { graph } = world;
+      const old = look.folder('inbox-id').delta_link;
+      graph.changeMessage(inbox[59], { isRead: true });
+      const held = graph.holdFirst(isMessageFetch);
+      await requestCatchUp(world);
+      const run = world.sync().runCatchUp();
+      await held.arrived;
+
+      // Were the work cut off at this moment, the next round would still get the change.
+      expect(look.folder('inbox-id').delta_link).toBe(old);
+      held.release();
+      expect(await run).toEqual({ status: 'completed' });
+      expect(look.folder('inbox-id').delta_link).toBe(graph.lastLink('delta', 'inbox-id'));
+    });
+
     it('applies up to four ids at the same moment', async () => {
       const { graph } = world;
       const changed = inbox.slice(50);
@@ -553,16 +611,36 @@ describe('once the mailbox is loaded', () => {
       expect(look.state().catch_up_requested_at).toBeNull();
     });
 
-    it('applies every other entry when one cannot be applied', async () => {
+    it.each<
+      [string, number, number | null, { status: number; body: unknown; headers?: Record<string, string> }]
+    >([
+      ['one cannot be applied', 1, null, refused],
+      ['more cannot be applied than are applied at one time', 5, null, refused],
+      ['more cannot be applied than are applied at one time, on several pages', 5, 3, refused],
+      [
+        'Microsoft limits the engine at some',
+        5,
+        null,
+        { status: 429, body: graphError('ApplicationThrottled'), headers: { 'retry-after': '0' } },
+      ],
+      [
+        'Graph says at some that the mailbox cannot be reached',
+        5,
+        null,
+        { status: 404, body: graphError('MailboxNotEnabledForRESTAPI') },
+      ],
+    ])('applies every other entry when %s', async (_label, count, pageSize, answer) => {
       const { graph } = world;
+      graph.maxPageSize = pageSize;
       const changed = inbox.slice(50);
       for (const id of changed) {
         graph.changeMessage(id, { isRead: true });
       }
-      // The entry that the listing names first: the others are not started yet when it fails.
-      const stuck = changed[0];
+      // The entries that the listing names first: when the first of them fails, others are still
+      // to be started.
+      const stuck = changed.slice(0, count);
       graph.intercept((request) =>
-        request.path === `/v1.0/me/messages/${stuck}` ? refused : undefined,
+        stuck.some((id) => request.path === `/v1.0/me/messages/${id}`) ? answer : undefined,
       );
       await requestCatchUp(world);
 
@@ -571,9 +649,8 @@ describe('once the mailbox is loaded', () => {
       expect(failuresOf(result)).toEqual([
         { step: 'folder', folderId: 'inbox-id', error: expect.any(ProviderError) },
       ]);
-      expect(look.row(stuck)?.is_read).toBe(false);
-      for (const id of changed.slice(1)) {
-        expect(look.row(id)?.is_read).toBe(true);
+      for (const id of changed) {
+        expect(look.row(id)?.is_read).toBe(!stuck.includes(id));
       }
     });
 
@@ -626,6 +703,122 @@ describe('once the mailbox is loaded', () => {
       expect(look.state().catch_up_requested_at).not.toBeNull();
     });
 
+    // Whatever Graph answers for one folder, and whether the folder is to be loaded or has its
+    // link, the folders after it get their turn (5.10, step 4).
+    it.each<[string, () => { status: number; body: unknown } | Promise<Error>]>([
+      ['refuses', () => refused],
+      ['limits', () => ({ status: 429, body: graphError('ApplicationThrottled') })],
+      [
+        'does not answer in time',
+        async () => {
+          await pause(11_000);
+          return new Error('The request was given up.');
+        },
+      ],
+    ])('does the other folders when Graph %s the requests for two of them', async (_label, answer) => {
+      const { graph } = world;
+      graph.addFolder({ id: 'plans', displayName: 'Plans' });
+      addMail(graph, 'plans', 2);
+      graph.changeMessage(receipts[0], { isRead: true });
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const travel = addMail(graph, 'travel', 2);
+      // One has its link, and the other is new.
+      const failing = ['archive-id', 'plans'];
+      graph.intercept((request) =>
+        failing.includes(folderIn(request) ?? '') ? answer() : undefined,
+      );
+      await requestCatchUp(world);
+      jest.useFakeTimers();
+      try {
+        const result = await throughTheWaits(world.sync().runCatchUp());
+
+        expect(failuresOf(result).map((failure) => failure.folderId).sort()).toEqual(failing);
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(look.row(receipts[0])?.is_read).toBe(true);
+      expect(look.folder('travel').initial_synced_at).not.toBeNull();
+      expect(look.mirroredIn('travel')).toEqual(travel);
+      expect(look.state().catch_up_requested_at).not.toBeNull();
+    });
+
+    it('does the other folders when one of them turns out to be gone', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'plans', displayName: 'Plans' });
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const travel = addMail(graph, 'travel', 2);
+      // It was deleted right after the folder round of this catch-up.
+      graph.intercept((request) =>
+        folderIn(request) === 'plans'
+          ? { status: 404, body: graphError('ErrorItemNotFound') }
+          : undefined,
+      );
+      await requestCatchUp(world);
+
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+
+      expect(look.folders()).not.toContain('plans');
+      expect(look.folder('travel').initial_synced_at).not.toBeNull();
+      expect(look.mirroredIn('travel')).toEqual(travel);
+    });
+
+    it('does the other folders when the store fails at one of them', async () => {
+      const { graph, mirror, accountId } = world;
+      graph.changeMessage(receipts[0], { isRead: true });
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: {
+          ...mirror.folders,
+          storeDeltaLink: async (account, folderId, delta) => {
+            if (folderId === 'archive-id') {
+              throw new Error('The database gave no answer.');
+            }
+            return mirror.folders.storeDeltaLink(account, folderId, delta);
+          },
+        },
+        messages: mirror.messages,
+        deliveries: world.deliveries,
+      });
+      await requestCatchUp(world);
+
+      const result = await sync.runCatchUp();
+
+      expect(failuresOf(result)).toEqual([
+        { step: 'folder', folderId: 'archive-id', error: expect.any(Error) },
+      ]);
+      expect(look.row(receipts[0])?.is_read).toBe(true);
+      expect(look.state().catch_up_requested_at).not.toBeNull();
+    });
+
+    it('gives its claim back when the store fails in the middle of it', async () => {
+      const { mirror, accountId } = world;
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: {
+          ...mirror.folders,
+          list: async () => {
+            throw new Error('The database is away.');
+          },
+        },
+        messages: mirror.messages,
+        deliveries: world.deliveries,
+      });
+      await requestCatchUp(world);
+
+      await sync.runCatchUp().catch(() => undefined);
+
+      expect(look.state().catch_up_started_at).toBeNull();
+      expect(look.state().catch_up_requested_at).not.toBeNull();
+      // So the next one need not wait until the claim is five minutes old.
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+    });
+
     it('brings what a notified message could not be fetched for (T3.11)', async () => {
       const { graph } = world;
       const id = inbox[59];
@@ -655,6 +848,38 @@ describe('once the mailbox is loaded', () => {
       expect(look.row(id)?.is_read).toBe(true);
       expect(look.state().catch_up_requested_at).toBeNull();
     });
+
+    // A `404` with a mailbox code says that the mailbox cannot be reached, and never that a
+    // folder is gone (3.4): the round fails, and the folder keeps everything it has.
+    it.each(['MailboxNotEnabledForRESTAPI', 'MailboxNotSupportedForRESTAPI'])(
+      'keeps a folder, its link and its messages when its round is answered 404 %s (3.4)',
+      async (code) => {
+        const { graph } = world;
+        const link = look.folder('receipts').delta_link;
+        expect(look.mirroredIn('receipts')).toEqual(receipts);
+        graph.intercept((request) =>
+          isDeltaRound(request) && folderIn(request) === 'receipts'
+            ? { status: 404, body: graphError(code) }
+            : undefined,
+        );
+        await requestCatchUp(world);
+
+        const result = await world.sync().runCatchUp();
+
+        expect(failuresOf(result)).toEqual([
+          {
+            step: 'folder',
+            folderId: 'receipts',
+            error: expect.objectContaining({ code: 'MAILBOX_NOT_AVAILABLE' }),
+          },
+        ]);
+        expect(look.folders()).toContain('receipts');
+        expect(look.folder('receipts').delta_link).toBe(link);
+        expect(look.mirroredIn('receipts')).toEqual(receipts);
+        // A later catch-up takes the folder up again.
+        expect(look.state().catch_up_requested_at).not.toBeNull();
+      },
+    );
   });
 
   describe('a folder that is new (T3.6)', () => {
@@ -677,6 +902,120 @@ describe('once the mailbox is loaded', () => {
       expect(travel.delta_link).toBe(graph.lastLink('delta', 'travel'));
       expect(look.mirroredIn('travel')).toEqual(mail);
       expect(look.state().catch_up_requested_at).toBeNull();
+    });
+
+    it('sets up a folder once more whose setup failed after it had its window (5.6)', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const mail = addMail(graph, 'travel', 2);
+      const stop = graph.intercept((request) =>
+        isBaseline(request) && folderIn(request) === 'travel' ? refused : undefined,
+      );
+      await requestCatchUp(world);
+      expect(failuresOf(await world.sync().runCatchUp())).toHaveLength(1);
+      // The first messages and the window are stored. The setup is not finished.
+      expect(look.folder('travel').synced_from).not.toBeNull();
+      expect(look.folder('travel').initial_synced_at).toBeNull();
+      stop();
+
+      const result = await world.sync().runCatchUp();
+
+      expect(result).toEqual({ status: 'completed' });
+      expect(look.folder('travel').initial_synced_at).not.toBeNull();
+      expect(look.folder('travel').delta_link).toBe(graph.lastLink('delta', 'travel'));
+      expect(look.mirroredIn('travel')).toEqual(mail);
+    });
+
+    it('stores what arrives while it loads a folder, also after a message of the folder was applied before', async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      const [first] = addMail(graph, 'travel', 1);
+      await world.sync().runFolderRound();
+      const sync = world.sync();
+      // A delivery names a message of the folder, which is not loaded yet, and the catch-up of
+      // the same unit of work loads it (4.8, step 5).
+      expect(await sync.handleNotifications(changed(first))).toEqual([]);
+      expect(look.row(first)).toBeUndefined();
+      let arrived = false;
+      graph.intercept((request) => {
+        if (isBaseline(request) && folderIn(request) === 'travel' && !arrived) {
+          arrived = true;
+          graph.addMessage('travel', { id: 'just-in', receivedDateTime: receivedAt(61) });
+        }
+        return undefined;
+      });
+
+      expect(await sync.runCatchUp()).toEqual({ status: 'completed' });
+
+      expect(look.mirroredIn('travel').sort()).toEqual([first, 'just-in'].sort());
+    });
+
+    it('loads a folder that turned up while the catch-up was at the messages', async () => {
+      const { graph } = world;
+      // The user makes a folder and moves a message into it, right after the folder round.
+      let made = false;
+      graph.intercept((request) => {
+        if (isDeltaRound(request) && !made) {
+          made = true;
+          graph.addFolder({ id: 'travel', displayName: 'Travel' });
+          graph.addMessage('travel', { id: 'ticket', receivedDateTime: receivedAt(1) });
+          graph.moveMessage(inbox[59], 'travel');
+        }
+        return undefined;
+      });
+      await requestCatchUp(world);
+
+      await world.sync().runCatchUp();
+      // What asks for a catch-up is served by the next one.
+      await world.sync().runCatchUp();
+
+      expect(look.folder('travel').initial_synced_at).not.toBeNull();
+      expect(look.mirroredIn('travel').sort()).toEqual([inbox[59], 'ticket'].sort());
+      expect(look.state().catch_up_requested_at).toBeNull();
+    });
+
+    it.each<[string, (folders: FolderStore) => FolderStore]>([
+      [
+        'the start of its window',
+        (folders) => ({
+          ...folders,
+          beginSetup: async () => {
+            throw new Error('The database is away.');
+          },
+        }),
+      ],
+      [
+        'the end of its setup',
+        (folders) => ({
+          ...folders,
+          completeSetup: async () => {
+            throw new Error('The database is away.');
+          },
+        }),
+      ],
+    ])('keeps the request when the store cannot write %s, and the next catch-up sets it up (5.6)', async (_what, change) => {
+      const { graph, mirror, accountId } = world;
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      await requestCatchUp(world);
+      const requested = look.state().catch_up_requested_at;
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: change(mirror.folders),
+        messages: mirror.messages,
+        deliveries: world.deliveries,
+      });
+
+      const result = await sync.runCatchUp().catch((error: unknown) => error);
+
+      expect(result).not.toEqual({ status: 'completed' });
+      expect(look.folder('travel').initial_synced_at).toBeNull();
+      expect(look.state().catch_up_requested_at).toBe(requested);
+
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+      expect(look.folder('travel').initial_synced_at).not.toBeNull();
     });
 
     it('sets up a folder that its own folder round finds, and asks for no second catch-up', async () => {
@@ -787,6 +1126,35 @@ describe('once the mailbox is loaded', () => {
   });
 
   describe('a folder whose delta link Graph no longer knows (T3.14)', () => {
+    /**
+     * Graph no longer knows the link that the store holds for the Inbox. Every other link is
+     * still good, so the Inbox is the one folder that the next catch-up loads afresh.
+     */
+    const loseTheLinkOfTheInbox = (): void => {
+      const lost = look.folder('inbox-id').delta_link;
+      world.graph.intercept((request) =>
+        request.url === lost ? { status: 410, body: graphError('SyncStateNotFound') } : undefined,
+      );
+    };
+
+    it('stores the newest 50 with the moment their request was sent, however long the answer takes (5.12)', async () => {
+      const { graph } = world;
+      loseTheLinkOfTheInbox();
+      await requestCatchUp(world);
+      const held = graph.holdFirst((request) => request.path === '/v1.0/me/mailFolders/inbox-id/messages');
+      const before = Date.now();
+      const run = world.sync().runCatchUp();
+      await held.arrived;
+      const sent = Date.now();
+      await pause(25);
+      held.release();
+      await run;
+
+      const fetchedAt = Date.parse(look.row(inbox[59])?.fetched_at ?? '');
+      expect(fetchedAt).toBeGreaterThanOrEqual(before);
+      expect(fetchedAt).toBeLessThanOrEqual(sent);
+    });
+
     it("puts the folder's newest 50 messages in place of its messages, and stores a new link", async () => {
       const { graph } = world;
       const old = look.folder('inbox-id');
@@ -824,6 +1192,27 @@ describe('once the mailbox is loaded', () => {
       expect(look.mirroredIn('receipts')).toEqual(receipts);
     });
 
+    it.each([
+      ['three', 3],
+      ['none', 0],
+    ])('lets everything count in a folder of whose messages %s are left (5.2)', async (_left, left) => {
+      const { graph } = world;
+      // The Inbox held 60 messages, so its window starts at the 11th.
+      expect(Date.parse(look.folder('inbox-id').synced_from ?? '')).toBe(Date.parse(receivedAt(11)));
+      for (const id of inbox.slice(0, inbox.length - left)) {
+        graph.removeMessage(id);
+      }
+      loseTheLinkOfTheInbox();
+      await requestCatchUp(world);
+
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+
+      const now = look.folder('inbox-id');
+      expect(Date.parse(now.synced_from ?? '')).toBe(EPOCH);
+      expect(now.delta_link).toBe(graph.lastLink('delta', 'inbox-id'));
+      expect(look.mirroredIn('inbox-id')).toEqual(inbox.slice(inbox.length - left));
+    });
+
     it('keeps the old link until the new baseline is stored', async () => {
       const { graph } = world;
       const old = look.folder('inbox-id');
@@ -852,6 +1241,148 @@ describe('once the mailbox is loaded', () => {
       expect(after.delta_link).toBe(graph.lastLink('delta', 'inbox-id'));
       expect(after.delta_link).not.toBe(old.delta_link);
       expect(look.mirroredIn('inbox-id')).toEqual([...inbox.slice(15), ...arrived]);
+    });
+
+    it('writes nothing until it has the newest 50, and then puts them in place and sets the window in one write (5.10)', async () => {
+      const { graph, mirror, accountId } = world;
+      const old = look.folder('inbox-id');
+      // Mail arrived in the meantime, so the newest 50 are the numbers 16 to 65 now.
+      const arrived = addMail(graph, 'inbox-id', 5, 61);
+      const newest = [...inbox.slice(15), ...arrived];
+
+      // What the catch-up does, in order: where it starts to read the messages of the Inbox, and
+      // every write that reaches the message store, for whichever folder.
+      const steps: string[] = [];
+      graph.intercept((request) => {
+        if (folderIn(request) === 'inbox-id') {
+          if (isDeltaRound(request)) {
+            steps.push('Graph is asked for the changes since the stored link');
+          } else if (isBaseline(request)) {
+            steps.push('Graph is asked for a new baseline');
+          } else if (!isMessageChanges(request)) {
+            steps.push(`Graph is asked for the newest ${request.query.$top}`);
+          }
+        }
+        return undefined;
+      });
+      loseTheLinkOfTheInbox();
+      // What each replacement was given, and what the mirror held of the folder when it came.
+      const replacements: unknown[] = [];
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: mirror.folders,
+        messages: {
+          ...mirror.messages,
+          async upsert(account, messages) {
+            steps.push(`the store upserts ${messages.length}`);
+            return mirror.messages.upsert(account, messages);
+          },
+          async replaceFolder(account, folderId, replacement) {
+            steps.push(
+              `the store replaces the messages of ${folderId} by ${replacement.messages.length}`,
+            );
+            replacements.push({
+              messages: replacement.messages.map((message) => message.id).sort(),
+              syncedFrom: Date.parse(replacement.syncedFrom),
+              found: {
+                messages: look.mirroredIn(folderId),
+                syncedFrom: look.folder(folderId).synced_from,
+              },
+            });
+            return mirror.messages.replaceFolder(account, folderId, replacement);
+          },
+          async remove(account, messageId, requestedAt) {
+            steps.push(`the store removes ${messageId}`);
+            return mirror.messages.remove(account, messageId, requestedAt);
+          },
+          async setRead(account, messageId, confirmed) {
+            steps.push(`the store sets the read state of ${messageId}`);
+            return mirror.messages.setRead(account, messageId, confirmed);
+          },
+        },
+        deliveries: world.deliveries,
+      });
+      await requestCatchUp(world);
+
+      const result = await sync.runCatchUp();
+
+      expect(result).toEqual({ status: 'completed' });
+      // One write, and it comes when the newest 50 are there. Nothing is written ahead of it,
+      // and nothing is emptied first. Nothing changed while the baseline was read, so nothing
+      // is written after it either.
+      expect(steps).toEqual([
+        'Graph is asked for the changes since the stored link',
+        'Graph is asked for the newest 50',
+        'the store replaces the messages of inbox-id by 50',
+        'Graph is asked for a new baseline',
+      ]);
+      // That write carries all 50 and the new window together, as `replace_folder_messages`
+      // takes them (6.8). Until it came, the mirror held the folder as it was.
+      expect(replacements).toEqual([
+        {
+          messages: newest,
+          syncedFrom: Date.parse(receivedAt(16)),
+          found: { messages: inbox.slice(10), syncedFrom: old.synced_from },
+        },
+      ]);
+      expect(look.mirroredIn('inbox-id')).toEqual(newest);
+      expect(Date.parse(look.folder('inbox-id').synced_from ?? '')).toBe(
+        Date.parse(receivedAt(16)),
+      );
+    });
+
+    it('leaves the folder as it was when the write that replaces its messages fails, and the next catch-up loads it again (5.10)', async () => {
+      const { graph, mirror, accountId } = world;
+      const arrived = addMail(graph, 'inbox-id', 5, 61);
+      loseTheLinkOfTheInbox();
+      const broken = new Error('The database is away.');
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: mirror.folders,
+        messages: {
+          ...mirror.messages,
+          // A transaction that fails has written nothing (6.8).
+          replaceFolder: async () => {
+            throw broken;
+          },
+        },
+        deliveries: world.deliveries,
+      });
+      await requestCatchUp(world);
+      const requested = look.state().catch_up_requested_at;
+      const old = look.folder('inbox-id');
+      const rows = mirror.messages.rows();
+
+      const result = await sync.runCatchUp();
+
+      expect(failuresOf(result)).toEqual([{ step: 'folder', folderId: 'inbox-id', error: broken }]);
+      // The newest 50 had not been written ahead of the replacement: every row is as it was,
+      // and the folder has its old window and its old link.
+      expect(mirror.messages.rows()).toEqual(rows);
+      expect(look.folder('inbox-id')).toMatchObject({
+        delta_link: old.delta_link,
+        synced_from: old.synced_from,
+        initial_synced_at: old.initial_synced_at,
+        last_delta_at: old.last_delta_at,
+      });
+      expect(look.state()).toMatchObject({
+        catch_up_requested_at: requested,
+        catch_up_started_at: null,
+      });
+
+      // The next catch-up gets the same answer for the old link, and loads the folder again.
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+      expect(look.mirroredIn('inbox-id')).toEqual([...inbox.slice(15), ...arrived]);
+      const after = look.folder('inbox-id');
+      expect(after.delta_link).toBe(graph.lastLink('delta', 'inbox-id'));
+      expect(after.delta_link).not.toBe(old.delta_link);
+      expect(look.state().catch_up_requested_at).toBeNull();
     });
 
     it('fails the round, and loads nothing anew, when a link is lost on a later page', async () => {
@@ -950,6 +1481,36 @@ describe('once the mailbox is loaded', () => {
       expect(look.mirroredIn('receipts')).toEqual([]);
     });
 
+    // A 404 says that a folder is gone, and this code that only its link is. So the folder is
+    // loaded again, and what Graph answers to that decides (5.10, D35).
+    it.each([
+      ['loads it again when it is still there', false],
+      ['deletes its row and its messages when it is gone', true],
+    ])('after a 404 with the code syncStateNotFound: %s', async (_what, gone) => {
+      const { graph } = world;
+      const old = look.folder('receipts').delta_link;
+      const arrived = gone ? [] : addMail(graph, 'receipts', 1, 61);
+      graph.intercept((request) => {
+        if (isDeltaRound(request) && folderIn(request) === 'receipts') {
+          return { status: 404, body: graphError('syncStateNotFound') };
+        }
+        return gone && folderIn(request) === 'receipts'
+          ? { status: 404, body: graphError('ErrorItemNotFound') }
+          : undefined;
+      });
+      await requestCatchUp(world);
+
+      expect(await world.sync().runCatchUp()).toEqual({ status: 'completed' });
+
+      if (gone) {
+        expect(look.folders()).not.toContain('receipts');
+        expect(look.mirroredIn('receipts')).toEqual([]);
+      } else {
+        expect(look.folder('receipts').delta_link).not.toBe(old);
+        expect(look.mirroredIn('receipts')).toEqual([...receipts, ...arrived]);
+      }
+    });
+
     it('deletes its row and its first messages when it goes before its baseline', async () => {
       const { graph } = world;
       graph.addFolder({ id: 'travel', displayName: 'Travel' });
@@ -992,6 +1553,38 @@ describe('once the mailbox is loaded', () => {
         catch_up_requested_at: requested,
         catch_up_started_at: null,
       });
+    });
+
+    it('loses nothing when the store cannot say which folders there are after its folder round', async () => {
+      const { graph, mirror, accountId } = world;
+      graph.changeMessage(inbox[59], { isRead: true });
+      await requestCatchUp(world);
+      const before = graph.requests.length;
+      const sync = createSync({
+        accountId,
+        mailbox: world.mailbox('background'),
+        accounts: world.accounts,
+        syncStates: mirror.syncStates,
+        folders: {
+          ...mirror.folders,
+          // The round reads them before its first request, and has them.
+          list: async (account) => {
+            if (graph.requests.slice(before).some((request) => request.path === FOLDER_TREE)) {
+              throw new Error('The database is away.');
+            }
+            return mirror.folders.list(account);
+          },
+        },
+        messages: mirror.messages,
+        deliveries: world.deliveries,
+      });
+
+      // Whether it rejects or says what failed is the engine's own choice.
+      await sync.runCatchUp().catch(() => undefined);
+      // The next one runs only when the first has left its request standing.
+      await world.sync().runCatchUp();
+
+      expect(look.row(inbox[59])?.is_read).toBe(true);
     });
 
     it('ends its remaining steps when Microsoft no longer honours the grant', async () => {

@@ -1,14 +1,23 @@
+import { randomBytes } from 'node:crypto';
+
 import { ApiError, errorResponse, withErrors } from '../../src/middleware/error';
 import type { ErrorCode } from '../../src/middleware/error';
 import type { Log } from '../../src/middleware/log';
 import { ProviderError } from '../../src/types/provider';
 import type { ProviderErrorCode } from '../../src/types/provider';
+import { engineFiles, textOf } from '../helpers/repository';
 
 // What every handler shares (CONTRACT.md 3): a handler throws a typed error, and one wrapper
 // turns it into a response in the envelope of 3.1.
 
+// Compile-time proofs. Jest compiles the tests and checks no types, so what is asserted with
+// these two is held by `npx tsc --noEmit -p tsconfig.test.json`, and by no run of Jest.
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Assert<Proof extends true> = Proof;
+
 // The table of CONTRACT.md 3.5, written out here so that a change to the engine's own shows.
-const STATUS_OF: Array<[ErrorCode, number]> = [
+const STATUS_OF = [
   ['VALIDATION_ERROR', 400],
   ['PROVIDER_REJECTED', 400],
   ['UNAUTHENTICATED', 401],
@@ -23,7 +32,12 @@ const STATUS_OF: Array<[ErrorCode, number]> = [
   ['INTERNAL_ERROR', 500],
   ['PROVIDER_UNAVAILABLE', 502],
   ['PROVIDER_TIMEOUT', 504],
-];
+] as const;
+
+// Compile-time: the table is every code that the engine can give a response (3.5), no more and
+// no fewer. A fifteenth code in the engine's own table has to be added here, where it shows
+// against the contract, or the type check of the tests fails.
+const everyCode: Assert<Equal<(typeof STATUS_OF)[number][0], ErrorCode>> = true;
 
 interface Logged {
   level: string;
@@ -89,6 +103,33 @@ describe('an error response (3.1)', () => {
     expect(error.code).toBe('PAYLOAD_TOO_LARGE');
     expect(error.message).toBe('The request body is too large.');
     expect(error.details).toEqual([]);
+  });
+});
+
+// These are all the codes a JSON response can carry (3.5). The engine keeps its own table of
+// them, which no test can read: it is not exported. The type check holds the two tables equal
+// (`everyCode` above), and Jest checks no types, so one test asks the engine at run time.
+describe('the codes that a JSON response can carry (3.5)', () => {
+  /**
+   * Every word that the engine's code holds, and so every one of its error codes: a code has to
+   * be written out where the engine gives it a status. The text is read, so the words of a
+   * comment count as well. A code that is put together from parts would not be found, and
+   * neither would one in a response that is written without `ApiError`.
+   */
+  const wordsOfTheEngine = (): string[] => {
+    const words = engineFiles().flatMap((file) => textOf(file).match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+    return [...new Set(words)];
+  };
+
+  test('are the fourteen of the table: the engine has a status for no other word of its code', () => {
+    // An error has a status, a number, when its code is in the engine's table. For a word such
+    // as `constructor` it has what every object holds under that name, and that is no number.
+    const known = wordsOfTheEngine().filter(
+      (word) => typeof new ApiError(word as ErrorCode, 'Words for people.').status === 'number',
+    );
+
+    expect(known.sort()).toEqual(STATUS_OF.map(([code]) => code).sort());
+    expect(everyCode).toBe(true);
   });
 });
 
@@ -178,6 +219,31 @@ describe('the wrapper around a handler', () => {
     expect(await response.text()).not.toContain('client state');
     expect(JSON.stringify(lines)).not.toContain('client state');
     expect(lines).toHaveLength(1);
+  });
+
+  test.each<[string, unknown]>([
+    ['the engine', new Error('The store could not be reached.')],
+    ['the provider', new ProviderError('PROVIDER_UNAVAILABLE', 'Words of the provider.')],
+    ['a value that is no error', 'thrown as it is'],
+  ])('the log of a failure of %s holds no Authorization header, cookie, validationToken or message body of the request (3.7)', async (_whose, failure) => {
+    const lines: Logged[] = [];
+    const secret = randomBytes(24).toString('base64url');
+    const request = new Request(`https://engine.example/webhook/graph?validationToken=${secret}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        Cookie: `vm_oauth=${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ body: { contentType: 'text', content: secret } }),
+    });
+
+    await withErrors(async () => {
+      throw failure;
+    }, logInto(lines))(request);
+
+    expect(lines).toHaveLength(1);
+    expect(JSON.stringify(lines)).not.toContain(secret);
   });
 
   test('writes the failure to the console when it is given no log of its own', async () => {
@@ -332,9 +398,6 @@ describe('a failure at the provider (3.4, 3.5)', () => {
 
   // Compile-time: the table above is every code that both a provider and a response know. A
   // code added to either side has to be added here, or the type check of the tests fails.
-  type Equal<A, B> =
-    (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
-  type Assert<Proof extends true> = Proof;
   type InTheTable = (typeof PROVIDER_FAILURES)[number][0];
   const proof: Assert<Equal<InTheTable, Extract<ProviderErrorCode, ErrorCode>>> = true;
 

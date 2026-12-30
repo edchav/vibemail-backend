@@ -16,7 +16,8 @@ import {
 import type { ApiWorld, ApiWorldOptions } from '../helpers/api-world';
 import { graphError } from '../helpers/fake-graph';
 import { AUTHORIZE_ENDPOINT } from '../helpers/fake-microsoft';
-import { FUNCTION_FILES, functionAt, ROOT } from '../helpers/http-server';
+import { FUNCTION_FILES, functionAt } from '../helpers/http-server';
+import { ROOT } from '../helpers/repository';
 import { addMail, throughTheWaits } from '../helpers/sync-world';
 
 // The Postman collection of the API (`docs/vibemail-api.postman_collection.json`), held against

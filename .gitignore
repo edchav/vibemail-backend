@@ -8,3 +8,6 @@ EOF
 /.postman/
 /postman/
 /docs/VibeMail API/
+# Files that hold secrets, such as .env.local (CONTRACT.md 7.4, 8.1).
+.env.*
+!.env.example

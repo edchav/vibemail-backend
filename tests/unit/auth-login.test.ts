@@ -1,8 +1,8 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import crypto, { createHash, createHmac, randomBytes } from 'node:crypto';
 
 import { createLoginHandler } from '../../src/auth/login';
 import type { Stores } from '../../src/handlers';
-import { claimsOf, cookieOf, createApiWorld, LOGIN_PATH } from '../helpers/api-world';
+import { claimsOf, cookieOf, createApiWorld, fragmentOf, LOGIN_PATH } from '../helpers/api-world';
 import { AUTHORIZE_ENDPOINT } from '../helpers/fake-microsoft';
 import { TEST_CLIENT_ID, TEST_REDIRECT_URI } from '../helpers/test-env';
 import { untouchable } from '../helpers/webhook-world';
@@ -62,6 +62,22 @@ describe('GET /api/v1/auth/microsoft/login (4.5)', () => {
     expect(query.get('state')).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(query.get('nonce')).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(query.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  test('every value in the address is percent-encoded', async () => {
+    const world = createApiWorld();
+
+    const response = await world.login();
+
+    // The text of the header itself: `new URL` reads a raw value and an encoded one alike.
+    const location = response.headers.get('location') ?? '';
+    const query = location.slice(location.indexOf('?') + 1);
+    expect(query).toContain(`redirect_uri=${encodeURIComponent(TEST_REDIRECT_URI)}`);
+    expect(query).toMatch(/(^|&)scope=openid%20/);
+    for (const field of query.split('&')) {
+      // Nothing but the characters that need no encoding, and percent escapes.
+      expect(field.slice(field.indexOf('=') + 1)).toMatch(/^(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})*$/);
+    }
   });
 
   test('has an empty body and is not kept by any cache', async () => {
@@ -149,6 +165,53 @@ describe('GET /api/v1/auth/microsoft/login (4.5)', () => {
     for (const name of ['state', 'nonce', 'code_challenge']) {
       expect(first.get(name)).not.toBe(second.get(name));
     }
+  });
+
+  // One instance of a function serves several requests at a time.
+  test('two browsers that start at the same moment each get the cookie of their own attempt, and both sign-ins complete (3.2)', async () => {
+    const world = createApiWorld();
+
+    const started = await Promise.all([world.login(), world.login()]);
+
+    for (const answer of started) {
+      const { code, state } = world.microsoft.authorize(answer.headers.get('location') ?? '');
+      const ended = await world.callback({ code, state: state ?? '' }, cookieOf(answer));
+      expect(fragmentOf(ended).get('error')).toBeNull();
+      expect(fragmentOf(ended).get('token')).not.toBeNull();
+    }
+  });
+
+  test('a browser that holds the cookie of an attempt gets a new cookie and new values, and that sign-in completes (3.2)', async () => {
+    const world = createApiWorld();
+    const first = await world.login();
+
+    const second = await world.call(world.handlers.login, 'GET', LOGIN_PATH, {
+      headers: { Cookie: cookieOf(first) },
+    });
+
+    expect(second.status).toBe(302);
+    const [before, now] = [first, second].map(
+      (answer) => new URL(answer.headers.get('location') ?? '').searchParams,
+    );
+    for (const name of ['state', 'nonce', 'code_challenge']) {
+      expect(now.get(name)).not.toBeNull();
+      expect(now.get(name)).not.toBe(before.get(name));
+    }
+    // The browser now holds the cookie of the second answer, and Microsoft sends it back.
+    const { code, state } = world.microsoft.authorize(second.headers.get('location') ?? '');
+    const answer = await world.callback({ code, state: state ?? '' }, cookieOf(second));
+    expect(fragmentOf(answer).get('error')).toBeNull();
+    expect(fragmentOf(answer).get('token')).not.toBeNull();
+  });
+
+  test('the address carries no prompt, no hint, no age and no acr_values, none of which 4.5 lists', async () => {
+    const world = createApiWorld();
+
+    const response = await world.login();
+
+    const query = new URL(response.headers.get('location') ?? '').searchParams;
+    const changesTheSignIn = ['prompt', 'login_hint', 'domain_hint', 'id_token_hint', 'max_age', 'acr_values'];
+    expect(changesTheSignIn.filter((name) => query.has(name))).toEqual([]);
   });
 
   test('sends no request to Microsoft and touches no store', async () => {
@@ -240,6 +303,28 @@ describe('GET /api/v1/auth/microsoft/login (4.5)', () => {
       expect(world.logged).toHaveLength(2);
       expect(world.storesAskedFor()).toBe(0);
     });
+  });
+
+  test('a failure of the route itself is answered 500 INTERNAL_ERROR too, with no redirect and no cookie', async () => {
+    const world = createApiWorld();
+    // The settings are read, and the first attempt goes through.
+    expect((await world.login()).status).toBe(302);
+    jest.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => {
+      throw new Error('No random bytes can be had.');
+    });
+
+    const response = await world.login();
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    expect(await response.json()).toEqual({
+      error: { code: 'INTERNAL_ERROR', message: 'The engine could not handle the request.', details: [] },
+    });
+    expect(response.headers.has('location')).toBe(false);
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(world.logged).toEqual([
+      { level: 'error', event: 'request-failed', fields: { failure: 'Error', message: 'No random bytes can be had.' } },
+    ]);
   });
 
   test.each(['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])(

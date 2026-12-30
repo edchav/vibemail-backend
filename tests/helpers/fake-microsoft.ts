@@ -223,6 +223,8 @@ export function createFakeMicrosoft(app: { clientId: string; clientSecret: strin
     idTokenClaims: {},
 
     async fetch(input, init) {
+      // Like the real fetch: a request whose signal has fired already is not sent.
+      init?.signal?.throwIfAborted();
       const address = new URL(input instanceof Request ? input.url : String(input));
       const url = address.origin + address.pathname;
       const method = init?.method ?? 'GET';

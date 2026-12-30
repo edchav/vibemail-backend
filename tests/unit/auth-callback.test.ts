@@ -1,4 +1,5 @@
-import crypto, { createHash, createHmac, randomBytes } from 'node:crypto';
+import crypto, { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { format } from 'node:util';
 
 import { createCallbackHandler } from '../../src/auth/callback';
 import type { Stores } from '../../src/handlers';
@@ -9,17 +10,20 @@ import {
   createApiWorld,
   fragmentOf,
   TEST_FRONTEND_URL,
+  watched,
+  watchedTokenCache,
 } from '../helpers/api-world';
 import type { ApiWorld, ApiWorldOptions } from '../helpers/api-world';
 import { GRAPH_ERROR_TEXT, graphError } from '../helpers/fake-graph';
 import type { GraphRequest } from '../helpers/fake-graph';
 import {
+  PERSONAL_TENANT_ID,
   refusal,
   SCOPES_AS_SHORT_NAMES,
   SCOPES_AS_URLS,
   TOKEN_ENDPOINT,
 } from '../helpers/fake-microsoft';
-import { openSealedTokenCache } from '../helpers/sealed-token-cache';
+import { openSealedTokenCache, tokensIn } from '../helpers/sealed-token-cache';
 import { addMail } from '../helpers/sync-world';
 import { TEST_REDIRECT_URI, TEST_WEBHOOK_URL } from '../helpers/test-env';
 
@@ -32,6 +36,7 @@ const INBOX_MESSAGES = '/v1.0/me/mailFolders/inbox-id/messages';
 const ARCHIVE_MESSAGES = '/v1.0/me/mailFolders/archive-id/messages';
 const FOLDER_CHANGES = '/v1.0/me/mailFolders/delta';
 const SUBSCRIPTIONS = '/v1.0/subscriptions';
+const FOLDER_LIST = '/api/v1/folders';
 
 const refused = { status: 403, body: graphError('ErrorAccessDenied') };
 
@@ -108,6 +113,14 @@ const folderRow = (world: ApiWorld, id: string) => {
   return row;
 };
 
+const messageRow = (world: ApiWorld, id: string) => {
+  const row = world.mirror.messages.rows().find((message) => message.id === id);
+  if (row === undefined) {
+    throw new Error(`The store holds no message ${id}.`);
+  }
+  return row;
+};
+
 const mirrored = (world: ApiWorld): string[] => world.mirror.messages.rows().map((row) => row.id).sort();
 
 describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
@@ -122,6 +135,36 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(response.headers.get('location')).toBe(`${TEST_FRONTEND_URL}#token=${jwt}`);
       expect(await response.text()).toBe('');
       expect(fragmentOf(response).has('error')).toBe(false);
+    });
+
+    // The stores in memory write a row at the moment they are called, so code that does not wait
+    // for them goes unnoticed. A store that is reached over a network writes it later.
+    test('the mailbox is set up before the browser gets its JWT, also in a store whose writes take a moment (4.1, 5.3)', async () => {
+      const aMoment = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+      const world = createApiWorld({
+        stores: (stores) => ({
+          ...stores,
+          syncStates: {
+            ...stores.syncStates,
+            create: async (accountId) => {
+              await aMoment();
+              await stores.syncStates.create(accountId);
+            },
+            completeMailboxSetup: async (accountId, now) => {
+              await aMoment();
+              await stores.syncStates.completeMailboxSetup(accountId, now);
+            },
+          },
+        }),
+      });
+
+      const { jwt } = await world.signIn();
+
+      expect(jwt).not.toBeNull();
+      expect(stateRow(world)).toMatchObject({
+        initial_synced_at: expect.any(String) as unknown as string,
+        catch_up_requested_at: expect.any(String) as unknown as string,
+      });
     });
 
     test('the JWT names the stored account and nothing else, for 24 hours (3.2)', async () => {
@@ -160,6 +203,16 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(createHash('sha256').update(form.code_verifier).digest('base64url')).toBe(
         attempt.sent.get('code_challenge'),
       );
+    });
+
+    test('the code reaches Microsoft as it came back, whatever its length and its characters (step 3)', async () => {
+      const world = createApiWorld();
+      const attempt = await begin(world);
+      const code = `M.C105_BAY.2.U.-${'Ab1!*$'.repeat(200)}+/=~%2B&'()`;
+
+      await world.callback({ code, state: attempt.state }, attempt.cookie);
+
+      expect(world.microsoft.requests.map((request) => request.form.code)).toEqual([code]);
     });
 
     test('stores the account: who it is, what was granted, and the tokens, encrypted (step 7)', async () => {
@@ -209,6 +262,31 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
         .filter((request) => request.url === TOKEN_ENDPOINT)
         .map((request) => request.form.grant_type);
       expect(grants).toEqual(['authorization_code']);
+    });
+
+    test('takes a name and an address in whatever letters they come, and the sealed tokens open again (6.5, 3.3)', async () => {
+      const world = createApiWorld();
+      const name = 'Тарас Łukā 𠮷田';
+      world.microsoft.user = { oid: randomUUID(), email: 'Taras+Work@Example.com', name };
+
+      // The mailbox work of the sign-in opens the tokens that step 7 has sealed.
+      const { error } = await world.signIn();
+      await world.settled();
+
+      expect(error).toBeNull();
+      expect(accountRow(world)).toMatchObject({ email: 'taras+work@example.com', display_name: name });
+      expect(folderRow(world, 'archive-id').initial_synced_at).not.toBeNull();
+    });
+
+    // Step 4 asks for a name to sign in with, and not for an address.
+    test('takes a phone number for the name that somebody signs in with, when there is no email (step 4)', async () => {
+      const world = createApiWorld();
+      world.microsoft.user = { oid: randomUUID(), preferredUsername: '+15555550123', name: 'Kim' };
+
+      const { error } = await world.signIn();
+
+      expect(error).toBeNull();
+      expect(accountRow(world).email).toBe('+15555550123');
     });
 
     test('before it redirects, the Inbox is loaded: its newest 50, and its delta link (T2.2)', async () => {
@@ -277,6 +355,107 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(jwt).not.toBeNull();
       expect(world.graph.requests.filter((request) => request.path === FOLDER_CHANGES).length).toBeGreaterThan(1);
     });
+
+    // The mailbox work of a sign-in is one unit of work (3.3): step 8 before the answer, and
+    // the catch-up of step 10 after it. The two tests below hold that from its two sides.
+    test('the mailbox work of a sign-in opens the stored token cache once, for steps 8 and 10 together (3.3)', async () => {
+      const opened: string[] = [];
+      const world = createApiWorld({ stores: watchedTokenCache(opened) });
+      addMail(world.graph, 'archive-id', 2);
+
+      const { accountId } = await world.signIn();
+
+      // Step 8 has called Graph: its unit of work opened the cache at its start.
+      expect(opened).toEqual([accountId]);
+
+      await world.settled();
+
+      // Step 10 has called Graph as well, to load Archive, and with the tokens that step 8 had
+      // opened: a unit of work of its own would have opened the stored cache once more.
+      expect(world.graph.requests.some((request) => request.path === ARCHIVE_MESSAGES)).toBe(true);
+      expect(opened).toEqual([accountId]);
+    });
+
+    test('the catch-up of step 10 does not renew the subscription that step 8 has created: it is the same work (5.10, T3.18)', async () => {
+      const world = createApiWorld();
+      addMail(world.graph, 'archive-id', 2);
+
+      await world.signIn();
+      await world.settled();
+
+      // The catch-up ran: it loaded Archive.
+      expect(folderRow(world, 'archive-id').initial_synced_at).not.toBeNull();
+      const aboutTheSubscription = world.graph.requests.filter((request) => request.path.startsWith(SUBSCRIPTIONS));
+      expect(aboutTheSubscription.map((request) => request.method)).toEqual(['POST']);
+    });
+  });
+
+  describe('what the stores hold after a sign-in (3.3)', () => {
+    /**
+     * A sign-in and the catch-up that follows it, for a mailbox with mail in two folders. What
+     * the five stores then hold is `world.stored()`, the text that the tests below search.
+     */
+    async function signInWithMail(): Promise<ApiWorld> {
+      const world = createApiWorld();
+      addMail(world.graph, 'inbox-id', 2);
+      addMail(world.graph, 'archive-id', 1);
+      await world.signIn();
+      await world.settled();
+      return world;
+    }
+
+    /** The search had rows to go through, in each of the four stores that a sign-in fills. */
+    function expectRowsInTheStores(world: ApiWorld): void {
+      expect(world.accounts.rows()).toHaveLength(1);
+      expect(world.mirror.syncStates.rows()).toHaveLength(1);
+      expect(world.mirror.folders.rows().length).toBeGreaterThan(0);
+      expect(mirrored(world)).toHaveLength(3);
+    }
+
+    test('no token that Microsoft returned is in any of them in plaintext, and the sealed cache opens to exactly those tokens (T1.3)', async () => {
+      const world = await signInWithMail();
+
+      const stored = world.stored();
+      const [issued] = world.microsoft.issued;
+      expect(stored).not.toContain(issued.accessToken);
+      expect(stored).not.toContain(issued.refreshToken ?? 'no-refresh-token');
+      expect(stored).not.toContain(issued.idToken ?? 'no-id-token');
+      // Those three are every token that Microsoft returned, and the engine holds them: the
+      // sealed cache of the account opens to them, and to no others.
+      expect(world.microsoft.issued).toHaveLength(1);
+      const row = accountRow(world);
+      const cache = openSealedTokenCache(
+        row.token_cache_ciphertext ?? '',
+        row.id,
+        world.env.ENCRYPTION_KEY ?? '',
+      );
+      expect(tokensIn(cache)).toEqual({
+        accessTokens: [issued.accessToken],
+        refreshTokens: [issued.refreshToken],
+        idTokens: [issued.idToken],
+      });
+      expectRowsInTheStores(world);
+    });
+
+    test('the key that seals the tokens is in none of them: not in base64, base64url or hexadecimal, and not as the numbers of a Buffer in JSON', async () => {
+      const world = await signInWithMail();
+
+      const stored = world.stored();
+      const key = world.env.ENCRYPTION_KEY ?? '';
+      const bytes = Buffer.from(key, 'base64');
+      // In base64: as the variable has it, with the padding at its end or without, and in
+      // base64url, which is how the parts of the sealed text are spelled.
+      expect(stored).not.toContain(key.replace(/=+$/, ''));
+      expect(stored).not.toContain(bytes.toString('base64url'));
+      // In hexadecimal, in either case of its letters.
+      expect(stored.toLowerCase()).not.toContain(bytes.toString('hex'));
+      // As numbers, which is how a Buffer reads in JSON.
+      expect(stored).not.toContain(bytes.join(','));
+      // And this is the key in use: the sealed cache of the account opens with it.
+      const row = accountRow(world);
+      expect(() => openSealedTokenCache(row.token_cache_ciphertext ?? '', row.id, key)).not.toThrow();
+      expectRowsInTheStores(world);
+    });
   });
 
   describe('a later sign-in (5.11)', () => {
@@ -290,6 +469,20 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(second.jwt).not.toBeNull();
       expect(second.accountId).toBe(first.accountId);
       expect(world.accounts.rows()).toHaveLength(1);
+    });
+
+    test('stores the email and the name that Microsoft gives now, in the one row of the account (step 7)', async () => {
+      const world = createApiWorld();
+      const first = await world.signIn();
+      await world.settled();
+      world.microsoft.user = { ...world.microsoft.user, email: 'New.Address@Example.com', name: 'New Name' };
+
+      const second = await world.signIn();
+
+      expect(second.accountId).toBe(first.accountId);
+      expect(world.accounts.rows().map((row) => [row.email, row.display_name])).toEqual([
+        ['new.address@example.com', 'New Name'],
+      ]);
     });
 
     test('stores the tokens of the new sign-in, sealed for the same account', async () => {
@@ -322,6 +515,37 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(jwt).not.toBeNull();
       expect(world.graph.requests).toHaveLength(before);
       expect(stateRow(world)).toEqual(state);
+    });
+
+    // A sign-in is one of the three that look for deliveries of the webhook whose work was cut
+    // off (5.10). Nothing else asks for the catch-up here: the look itself has to.
+    test('with nothing requested, it still finds a delivery of the webhook that was cut off more than 5 minutes before: a catch-up runs, and the change reaches the mirror (5.10, T3.16)', async () => {
+      const world = createApiWorld();
+      const inbox = addMail(world.graph, 'inbox-id', 3);
+      await world.signIn();
+      await world.settled();
+      // Outlook changed a message, and the webhook noted the delivery that said so. Its work was
+      // cut off before it fetched anything: the row is still there, and no catch-up is requested.
+      world.graph.changeMessage(inbox[2], { isRead: true });
+      await world.deliveries.note([
+        {
+          id: randomUUID(),
+          accountId: accountRow(world).id,
+          receivedAt: new Date(Date.now() - 5 * 60_000 - 1).toISOString(),
+        },
+      ]);
+      expect(messageRow(world, inbox[2]).is_read).toBe(false);
+      expect(stateRow(world).catch_up_requested_at).toBeNull();
+
+      const { jwt } = await world.signIn();
+      await world.settled();
+
+      expect(jwt).not.toBeNull();
+      expect(messageRow(world, inbox[2]).is_read).toBe(true);
+      expect(world.deliveries.rows()).toEqual([]);
+      // The catch-up that the look asked for has run to its end.
+      expect(stateRow(world)).toMatchObject({ catch_up_requested_at: null, catch_up_started_at: null });
+      expect(world.logged).toEqual([]);
     });
 
     test('does not set up the mailbox a second time', async () => {
@@ -401,6 +625,174 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(stateRow(world).catch_up_requested_at).toBeNull();
     });
 
+    // One instance of a function serves several requests at a time.
+    test('two people who sign in at the same moment each get a JWT for their own account, and the mailbox of each is loaded (3.2, 5.10)', async () => {
+      const world = createApiWorld();
+      const first = await begin(world);
+      // The mailbox work of the first person waits for Graph ...
+      const held = world.graph.holdFirst(() => true);
+      const firstAnswer = finish(world, first);
+      await held.arrived;
+
+      // ... while a second person signs in, from the login route to the redirect.
+      world.microsoft.user = {
+        oid: randomUUID(),
+        email: 'kim@example.com',
+        preferredUsername: 'kim@example.com',
+        name: 'Kim',
+      };
+      const secondAnswer = await finish(world, await begin(world));
+      held.release();
+      const answers = [await firstAnswer, secondAnswer];
+      await world.settled();
+
+      const idOf = (email: string): string | undefined =>
+        world.accounts.rows().find((row) => row.email === email)?.id;
+      const accounts = [idOf('someone@example.com'), idOf('kim@example.com')];
+      expect(new Set(accounts).size).toBe(2);
+      expect(answers.map((answer) => claimsOf(fragmentOf(answer).get('token') ?? '').sub)).toEqual(accounts);
+      // The mailbox of each is set up, and the catch-up of step 10 has run for both: no account
+      // has a request left.
+      const states = world.mirror.syncStates
+        .rows()
+        .map((row) => [row.initial_synced_at !== null, row.catch_up_requested_at]);
+      expect(states).toEqual([
+        [true, null],
+        [true, null],
+      ]);
+    });
+
+    test('somebody else who signs in meanwhile takes nothing from it: each row holds the tokens of its own person', async () => {
+      // The next look at a stored account waits until the test lets it go on.
+      let next: { arrived: () => void; released: Promise<void> } | null = null;
+      const world = createApiWorld({
+        stores: (stores) => ({
+          ...stores,
+          accounts: {
+            ...stores.accounts,
+            getTokens: async (accountId) => {
+              const held = next;
+              next = null;
+              held?.arrived();
+              await held?.released;
+              return stores.accounts.getTokens(accountId);
+            },
+          },
+        }),
+      });
+      const someone = world.microsoft.user;
+      await world.signIn();
+      await world.settled();
+      let release = (): void => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const arrived = new Promise<void>((resolve) => {
+        next = { arrived: resolve, released };
+      });
+
+      const returning = world.signIn();
+      await arrived;
+      const [, renewed] = world.microsoft.issued;
+      world.microsoft.user = { oid: randomUUID(), email: 'kim@example.com', name: 'Kim' };
+      const { error } = await world.signIn();
+      const [, , ofKim] = world.microsoft.issued;
+      release();
+
+      expect([(await returning).error, error]).toEqual([null, null]);
+      await world.settled();
+      const held = world.accounts.rows().map((row) => {
+        const cache = openSealedTokenCache(row.token_cache_ciphertext ?? '', row.id, world.env.ENCRYPTION_KEY ?? '');
+        return [row.microsoft_user_id, row.email, tokensIn(cache).refreshTokens];
+      });
+      expect(held).toEqual([
+        [someone.oid, 'someone@example.com', [renewed.refreshToken]],
+        [world.microsoft.user.oid, 'kim@example.com', [ofKim.refreshToken]],
+      ]);
+    });
+
+    // One instance of a function can serve for hours or days, so what the engine made when it was
+    // started has to be right later as well.
+    test('a week after the engine was started a sign-in completes as on the first: its JWT lasts 24 hours, the old one has run out, and the subscription is live (3.2, 5.11)', async () => {
+      const world = createApiWorld();
+      const first = await world.signIn();
+      await world.settled();
+      const later = Date.now() + 7 * 24 * 60 * 60 * 1000;
+      // Only the clock is moved. Timers stay real.
+      jest.useFakeTimers({
+        now: later,
+        doNotFake: [
+          'clearImmediate',
+          'clearInterval',
+          'clearTimeout',
+          'hrtime',
+          'nextTick',
+          'performance',
+          'queueMicrotask',
+          'setImmediate',
+          'setInterval',
+          'setTimeout',
+        ],
+      });
+      try {
+        const { jwt, error } = await world.signIn();
+        await world.settled();
+        const [now, before] = await Promise.all(
+          [jwt, first.jwt].map((token) => world.call(world.handlers.folders, 'GET', FOLDER_LIST, { jwt: token ?? '' })),
+        );
+
+        expect(error).toBeNull();
+        expect(claimsOf(jwt ?? '').exp).toBe(Math.floor(later / 1000) + 24 * 60 * 60);
+        expect([now.status, before.status]).toEqual([200, 401]);
+        expect(Date.parse(stateRow(world).subscription_expires_at ?? '')).toBeGreaterThan(later);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test.each([
+      ['the catch-up cannot be requested', (world: ApiWorld) => jest.spyOn(world.mirror.syncStates, 'requestCatchUp')],
+      ['the store does not say what state the account was in', (world: ApiWorld) => jest.spyOn(world.accounts, 'getTokens')],
+    ])('an account that needed a new sign-in is not made active without a request for its catch-up when %s (5.11)', async (_when, spyOn) => {
+      const world = createApiWorld();
+      await world.signIn();
+      await world.settled();
+      const row = accountRow(world);
+      expect(await world.accounts.markReauthRequired(row.id, row.updated_at)).toBe(true);
+      // The store fails a moment after it is asked, as one that is reached over a network does.
+      spyOn(world).mockImplementation(async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        throw new Error('The store could not be reached.');
+      });
+
+      await world.signIn();
+
+      // Active and not requested is the gap that nothing knows about.
+      const now = [accountRow(world).status, stateRow(world).catch_up_requested_at];
+      expect(now).not.toEqual(['active', null]);
+    });
+
+    // Its subscription could not be renewed meanwhile, so it has none.
+    test('an account that needed a new sign-in gets no JWT before it has a live subscription again (step 8, 5.11)', async () => {
+      const world = createApiWorld();
+      await world.signIn();
+      await world.settled();
+      const row = accountRow(world);
+      const old = world.graph.subscriptions()[0].id;
+      world.graph.removeSubscription(old);
+      await world.mirror.syncStates.storeSubscriptionExpiry(row.id, old, new Date(Date.now() - 60_000).toISOString());
+      expect(await world.accounts.markReauthRequired(row.id, row.updated_at)).toBe(true);
+      const stop = world.graph.intercept((request) => (isCreation(request) ? refused : undefined));
+
+      const failed = await world.signIn();
+
+      expectError(failed.response, 'SYNC_SETUP_FAILED');
+      stop();
+      const { jwt } = await world.signIn();
+      expect(jwt).not.toBeNull();
+      expect(world.graph.subscriptions().map((one) => one.id)).toEqual([stateRow(world).subscription_id]);
+    });
+
     test('for an active account no catch-up is requested', async () => {
       const world = createApiWorld();
       await world.signIn();
@@ -409,6 +801,55 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       await world.signIn();
 
       expect(stateRow(world).catch_up_requested_at).toBeNull();
+    });
+  });
+
+  describe('a sign-in that fails leaves a JWT that the UI already holds as it was (4.1)', () => {
+    test.each<[string, string, (world: ApiWorld) => Promise<Response>]>([
+      [
+        'the user declines at Microsoft',
+        'OAUTH_ACCESS_DENIED',
+        async (world) => {
+          const attempt = await begin(world);
+          return world.callback({ error: 'access_denied', state: attempt.state }, attempt.cookie);
+        },
+      ],
+      [
+        'Microsoft refuses the code',
+        'OAUTH_CODE_EXCHANGE_FAILED',
+        async (world) => {
+          const attempt = await begin(world);
+          world.microsoft.answerNext(400, refusal('invalid_grant', 70008, 'The code has expired.'));
+          return finish(world, attempt);
+        },
+      ],
+      [
+        'the mailbox work of the sign-in fails, after its tokens were stored',
+        'SYNC_SETUP_FAILED',
+        async (world) => {
+          // The subscription has run out, and Graph creates no new one.
+          const old = world.graph.subscriptions()[0].id;
+          world.graph.removeSubscription(old);
+          await world.mirror.syncStates.storeSubscriptionExpiry(
+            accountRow(world).id,
+            old,
+            new Date(Date.now() - 60_000).toISOString(),
+          );
+          world.graph.intercept((request) => (isCreation(request) ? refused : undefined));
+          return (await world.signIn()).response;
+        },
+      ],
+    ])('when %s', async (_when, code, signInThatFails) => {
+      const world = createApiWorld();
+      const first = await world.signIn();
+      await world.settled();
+
+      const failed = await signInThatFails(world);
+
+      expectError(failed, code);
+      expect(accountRow(world).status).toBe('active');
+      const answer = await world.call(world.handlers.folders, 'GET', FOLDER_LIST, { jwt: first.jwt ?? '' });
+      expect(answer.status).toBe(200);
     });
   });
 
@@ -554,6 +995,10 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
 
     test.each<[string, Record<string, string>]>([
       ['any other error', { error: 'server_error', error_description: 'AADSTS90000: Something failed.' }],
+      // Only access_denied means that the user declined. These three are near it in meaning.
+      ['consent that Microsoft still wants', { error: 'consent_required' }],
+      ['a sign-in that Microsoft still wants', { error: 'login_required' }],
+      ['a step that Microsoft wants from the user', { error: 'interaction_required' }],
       ['an error with a code next to it', { error: 'temporarily_unavailable', code: 'a-code' }],
       ['an error without a name', { error: '' }],
       ['neither a code nor an error', {}],
@@ -653,6 +1098,130 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expectError(response, 'OAUTH_CODE_EXCHANGE_FAILED');
     });
 
+    test('when the code is the one of another attempt, so that the verifier does not fit it (PKCE)', async () => {
+      const world = createApiWorld();
+      const first = await begin(world);
+      const second = await begin(world);
+
+      // The state and the cookie are those of the second attempt, so step 1 passes.
+      const response = await world.callback({ code: first.code, state: second.state }, second.cookie);
+
+      expectError(response, 'OAUTH_CODE_EXCHANGE_FAILED');
+      // What Microsoft refused: the verifier it was sent fits the second attempt and not the code.
+      expect(world.microsoft.requests).toHaveLength(1);
+      const challenge = createHash('sha256')
+        .update(world.microsoft.requests[0].form.code_verifier)
+        .digest('base64url');
+      expect(challenge).toBe(second.sent.get('code_challenge'));
+      expect(challenge).not.toBe(first.sent.get('code_challenge'));
+      expect(world.microsoft.issued).toEqual([]);
+      expect(world.accounts.rows()).toEqual([]);
+    });
+
+    test('when the client secret is not the one that Microsoft knows', async () => {
+      const world = createApiWorld({ env: { MICROSOFT_CLIENT_SECRET: 'not-the-secret-of-the-app' } });
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'OAUTH_CODE_EXCHANGE_FAILED');
+      expect(world.microsoft.requests).toHaveLength(1);
+      expect(world.microsoft.issued).toEqual([]);
+      expect(world.accounts.rows()).toEqual([]);
+    });
+
+    const directoryTenant = '72f988bf-86f1-41af-91ab-2d7cd011db47';
+
+    // An answer or an ID token that fails the checks of steps 3 and 4.
+    test.each<[string, (world: ApiWorld) => void]>([
+      [
+        'Microsoft answers with an error page',
+        (world) => world.microsoft.answerNext(503, '<html>Service unavailable</html>'),
+      ],
+      ['the answer is empty', (world) => world.microsoft.answerNext(200, {})],
+      [
+        'the answer brings no access token',
+        (world) => {
+          world.microsoft.issuesAccessTokens = false;
+        },
+      ],
+      [
+        'the answer brings no refresh token',
+        (world) => {
+          world.microsoft.issuesRefreshTokens = false;
+        },
+      ],
+      [
+        'the answer brings no ID token',
+        (world) => {
+          world.microsoft.issuesIdTokens = false;
+        },
+      ],
+      [
+        'the ID token is for another app',
+        (world) => {
+          world.microsoft.idTokenClaims = { aud: 'another-app' };
+        },
+      ],
+      [
+        'the ID token is from the tenant of a directory',
+        (world) => {
+          world.microsoft.idTokenClaims = {
+            tid: directoryTenant,
+            iss: `https://login.microsoftonline.com/${directoryTenant}/v2.0`,
+          };
+        },
+      ],
+      // Each of the two claims is checked: here the issuer is the right one.
+      [
+        'the ID token names the issuer of personal accounts but the tenant of a directory',
+        (world) => {
+          world.microsoft.idTokenClaims = { tid: directoryTenant };
+        },
+      ],
+      [
+        'the ID token names another issuer',
+        (world) => {
+          world.microsoft.idTokenClaims = { iss: `https://login.example.com/${PERSONAL_TENANT_ID}/v2.0` };
+        },
+      ],
+      [
+        'the ID token has expired',
+        (world) => {
+          world.microsoft.idTokenClaims = { exp: Math.floor(Date.now() / 1000) - 1 };
+        },
+      ],
+      [
+        'the ID token has no expiry',
+        (world) => {
+          world.microsoft.idTokenClaims = { exp: undefined };
+        },
+      ],
+      [
+        'the ID token has no oid',
+        (world) => {
+          world.microsoft.idTokenClaims = { oid: undefined };
+        },
+      ],
+      [
+        'the ID token has neither email nor preferred_username',
+        (world) => {
+          world.microsoft.user.email = undefined;
+          world.microsoft.user.preferredUsername = undefined;
+        },
+      ],
+    ])('when %s', async (_when, arrange) => {
+      const world = createApiWorld();
+      const attempt = await begin(world);
+      arrange(world);
+
+      const response = await finish(world, attempt);
+
+      expectError(response, 'OAUTH_CODE_EXCHANGE_FAILED');
+      // Nothing is stored for a sign-in that did not pass its checks, and Graph is not asked.
+      expect(world.accounts.rows()).toEqual([]);
+      expect(world.graph.requests).toEqual([]);
+    });
+
     test('the failure is logged under its code, without the code that was redeemed', async () => {
       const world = createApiWorld();
       const attempt = await begin(world);
@@ -687,6 +1256,23 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
     });
   });
 
+  // Only Mail.ReadWrite and Mail.Send are required, and only the last segment of an entry counts.
+  test.each([
+    ['Mail.Read is left out, which Mail.ReadWrite includes', 'openid profile email Mail.ReadWrite Mail.Send'],
+    [
+      'the scopes are addresses of another host',
+      'openid profile https://outlook.office.com/Mail.ReadWrite https://outlook.office.com/Mail.Send',
+    ],
+  ])('a sign-in completes when %s (step 5)', async (_what, scope) => {
+    const world = createApiWorld();
+    world.microsoft.scope = scope;
+
+    const { jwt, error } = await world.signIn();
+
+    expect(error).toBeNull();
+    expect(jwt).not.toBeNull();
+  });
+
   describe('ACCOUNT_NOT_ALLOWED (step 6, A1)', () => {
     test('when ALLOWED_EMAILS is set and does not name the account, and nothing is stored for it', async () => {
       const world = createApiWorld({ env: { ALLOWED_EMAILS: 'kim@example.com, lee@example.org' } });
@@ -709,8 +1295,96 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(jwt).not.toBeNull();
     });
 
+    test.each([
+      ['xkim@example.com', 'ends in an allowed address'],
+      ['kim@example.com.attacker.example', 'starts with an allowed address'],
+      ['kim@example.net', 'has the name of an allowed address at another domain'],
+      ['sam@example.com', 'has the domain of an allowed address'],
+    ])('%s may not sign in: it only %s', async (email) => {
+      const world = createApiWorld({ env: { ALLOWED_EMAILS: 'kim@example.com, lee@example.org' } });
+      world.microsoft.user = { ...world.microsoft.user, email, preferredUsername: email };
+      const empty = world.stored();
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'ACCOUNT_NOT_ALLOWED');
+      expect(world.stored()).toBe(empty);
+    });
+
+    test.each(['kim@example.com', 'lee@example.org', 'max@example.net'])(
+      '%s may sign in, wherever it stands in the list',
+      async (email) => {
+        const world = createApiWorld({
+          env: { ALLOWED_EMAILS: 'kim@example.com, lee@example.org, max@example.net' },
+        });
+        world.microsoft.user = { ...world.microsoft.user, email, preferredUsername: email };
+
+        const { jwt, error } = await world.signIn();
+
+        expect(error).toBeNull();
+        expect(jwt).not.toBeNull();
+      },
+    );
+
+    test('an account that signed in before is refused as well once the list does not name it, and its row stays as it was', async () => {
+      const before = createApiWorld({ env: { ALLOWED_EMAILS: 'someone@example.com, kim@example.com' } });
+      expect((await before.signIn()).error).toBeNull();
+      await before.settled();
+      // The owner takes the address off the list. The next deployment reads the new value, and
+      // finds the same database.
+      const world = createApiWorld({
+        env: { ...before.env, ALLOWED_EMAILS: 'kim@example.com' },
+        stores: () => ({
+          accounts: before.accounts,
+          syncStates: before.mirror.syncStates,
+          folders: before.mirror.folders,
+          messages: before.mirror.messages,
+          deliveries: before.deliveries,
+        }),
+      });
+      world.microsoft.user = before.microsoft.user;
+      const stored = before.stored();
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'ACCOUNT_NOT_ALLOWED');
+      expect(before.stored()).toBe(stored);
+    });
+
     test('an address that only holds an allowed one is not allowed', async () => {
       const world = createApiWorld({ env: { ALLOWED_EMAILS: 'someone@example.com.attacker.example' } });
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'ACCOUNT_NOT_ALLOWED');
+    });
+  });
+
+  describe('when two steps fail at once, the earlier one gives the code (4.1)', () => {
+    const tooFewScopes = 'openid profile email Mail.Read';
+
+    test('an ID token that fails step 4 comes before scopes that fail step 5', async () => {
+      const world = createApiWorld();
+      world.microsoft.idTokenClaims = { aud: 'another-app' };
+      world.microsoft.scope = tooFewScopes;
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'OAUTH_CODE_EXCHANGE_FAILED');
+    });
+
+    test('scopes that fail step 5 come before an account that step 6 does not allow', async () => {
+      const world = createApiWorld({ env: { ALLOWED_EMAILS: 'kim@example.com' } });
+      world.microsoft.scope = tooFewScopes;
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'OAUTH_INSUFFICIENT_SCOPE');
+    });
+
+    test('an account that step 6 does not allow comes before a mailbox that step 8 cannot use', async () => {
+      const world = createApiWorld({ env: { ALLOWED_EMAILS: 'kim@example.com' } });
+      world.graph.mailboxEnabled = false;
 
       const { response } = await world.signIn();
 
@@ -727,6 +1401,40 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
 
       expectError(response, 'MAILBOX_NOT_AVAILABLE');
       expect(world.handedOver).toEqual([]);
+    });
+
+    test('at a later sign-in as well, when repair needs Graph (step 8, 5.11)', async () => {
+      const world = createApiWorld();
+      await world.signIn();
+      await world.settled();
+      const old = world.graph.subscriptions()[0].id;
+      world.graph.removeSubscription(old);
+      await world.mirror.syncStates.storeSubscriptionExpiry(
+        accountRow(world).id,
+        old,
+        new Date(Date.now() - 60_000).toISOString(),
+      );
+      world.graph.mailboxEnabled = false;
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'MAILBOX_NOT_AVAILABLE');
+    });
+
+    test('when Graph does not support the mailbox for REST: its second code for the same', async () => {
+      const world = createApiWorld();
+      world.graph.intercept(() => ({ status: 404, body: graphError('MailboxNotSupportedForRESTAPI') }));
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'MAILBOX_NOT_AVAILABLE');
+      // It is no failure that another try could mend: Graph was asked once.
+      expect(world.graph.requests).toHaveLength(1);
+      expect(world.handedOver).toEqual([]);
+      expect(world.logged[0]).toMatchObject({
+        event: 'sign-in-failed',
+        fields: { code: 'MAILBOX_NOT_AVAILABLE', providerCode: 'MailboxNotSupportedForRESTAPI' },
+      });
     });
   });
 
@@ -761,6 +1469,102 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
       expect(world.graph.subscriptions()).toHaveLength(1);
     });
 
+    // Microsoft has issued the tokens, and Graph takes none of them.
+    test('when Graph answers 401 to the new tokens, also after a renewal', async () => {
+      const world = createApiWorld();
+      world.graph.intercept(() => ({ status: 401, body: graphError('InvalidAuthenticationToken') }));
+
+      const { response, jwt } = await world.signIn();
+
+      expectError(response, 'SYNC_SETUP_FAILED');
+      expect(jwt).toBeNull();
+    });
+
+    // When the subscription or the Inbox setup fails, step 1 has stored the folder tree
+    // already. The next sign-in does not go on from the step that failed (5.3).
+    test.each(steps.slice(1))(
+      'when %s fails, the next sign-in starts again at step 1: the folder round comes before anything else (5.3)',
+      async (_step, isTheStep) => {
+        const world = createApiWorld();
+        addMail(world.graph, 'inbox-id', 3);
+        const stop = world.graph.intercept((request) => (isTheStep(request) ? refused : undefined));
+        const failed = await world.signIn();
+        expectError(failed.response, 'SYNC_SETUP_FAILED');
+        expect(stateRow(world).folders_delta_link).not.toBeNull();
+        stop();
+        const before = world.graph.requests.length;
+
+        const second = await world.signIn();
+
+        expect(second.jwt).not.toBeNull();
+        const sent = world.graph.requests.slice(before);
+        // The folder round first, and the step that had failed after it.
+        expect(`${sent[0]?.method} ${sent[0]?.path}`).toBe(`GET ${FOLDER_CHANGES}`);
+        expect(sent.slice(1).some(isTheStep)).toBe(true);
+      },
+    );
+
+    test.each<[string, number, string, string]>([
+      ['Graph is unavailable', 503, 'ServiceUnavailable', 'PROVIDER_UNAVAILABLE'],
+      ['Graph is limiting the requests', 429, 'ApplicationThrottled', 'RATE_LIMITED'],
+    ])('when %s through every try of the mailbox work', async (_when, status, graphCode, failure) => {
+      const world = createApiWorld();
+      world.graph.intercept(() => ({ status, body: graphError(graphCode), headers: { 'retry-after': '0' } }));
+
+      const { response, jwt } = await world.signIn();
+
+      expectError(response, 'SYNC_SETUP_FAILED');
+      expect(jwt).toBeNull();
+      // Background work: the first call was tried three times before the sign-in gave up (3.4).
+      expect(world.graph.requests).toHaveLength(3);
+      expect(world.handedOver).toEqual([]);
+      expect(world.logged).toHaveLength(1);
+      expect(world.logged[0]).toMatchObject({
+        event: 'sign-in-failed',
+        fields: { code: 'SYNC_SETUP_FAILED', failure, providerCode: graphCode },
+      });
+    });
+
+    test('when Microsoft cannot reach the webhook, so that Graph creates no subscription', async () => {
+      const world = createApiWorld();
+      world.graph.webhook = async () => {
+        throw new TypeError('fetch failed');
+      };
+
+      const { response, jwt } = await world.signIn();
+
+      expectError(response, 'SYNC_SETUP_FAILED');
+      expect(jwt).toBeNull();
+      expect(world.graph.handshakes).toEqual([TEST_WEBHOOK_URL]);
+      expect(world.graph.subscriptions()).toEqual([]);
+      expect(stateRow(world).subscription_id).toBeNull();
+      expect(world.logged[0]).toMatchObject({
+        event: 'sign-in-failed',
+        fields: { code: 'SYNC_SETUP_FAILED', failure: 'PROVIDER_REJECTED', providerCode: 'ValidationError' },
+      });
+    });
+
+    test('when the store cannot write that mailbox setup is complete', async () => {
+      const world = createApiWorld({
+        stores: (stores) => ({
+          ...stores,
+          syncStates: {
+            ...stores.syncStates,
+            completeMailboxSetup: async () => {
+              throw new Error('The store could not be written.');
+            },
+          },
+        }),
+      });
+
+      const { response, jwt } = await world.signIn();
+
+      // Without that write no catch-up and no daily run takes up the account before the next sign-in.
+      expectError(response, 'SYNC_SETUP_FAILED');
+      expect(jwt).toBeNull();
+      expect(stateRow(world).initial_synced_at).toBeNull();
+    });
+
     test('when the account cannot be stored', async () => {
       const world = createApiWorld({
         stores: (stores) => ({
@@ -778,6 +1582,70 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
 
       expectError(response, 'SYNC_SETUP_FAILED');
       expect(world.graph.requests).toEqual([]);
+    });
+
+    // Steps 7 and 8 call the stores many times, and any of these calls can fail. If one failed
+    // unnoticed, the UI would get a JWT for an account whose new tokens are not stored, or
+    // whose subscription nobody has looked at. This engine ends the sign-in when a call fails.
+    // An engine that repeated the call, or got both steps done without it, could hand out a JWT
+    // (4.1). The contract leaves that open, and this test does not.
+    test.each<[string, (world: ApiWorld) => Promise<void>]>([
+      ['a first sign-in', async () => undefined],
+      [
+        // Its subscription is still live. So step 8 asks Graph for nothing, and does not notice
+        // when the new tokens are missing.
+        'the sign-in of an account that needs one',
+        async (world) => {
+          await world.signIn();
+          await world.settled();
+          const row = accountRow(world);
+          expect(await world.accounts.markReauthRequired(row.id, row.updated_at)).toBe(true);
+        },
+      ],
+    ])('whichever one call of a store fails, at %s', async (_which, prepare) => {
+      /** The sign-in at which the call with this number fails, from 1 on. None fails at 0. */
+      const signInWith = async (
+        failing: number,
+      ): Promise<{ world: ApiWorld; response: Response; calls: string[] }> => {
+        const asked: string[] = [];
+        let failsAt = 0;
+        const world = createApiWorld({ stores: watched(asked, () => asked.length === failsAt) });
+        await prepare(world);
+        asked.length = 0;
+        failsAt = failing;
+        const { response } = await world.signIn();
+        // What follows the answer has not begun yet, so these are the calls of steps 7 and 8.
+        const calls = [...asked];
+        failsAt = 0;
+        await world.settled();
+        return { world, response, calls };
+      };
+      const { response: usual, calls } = await signInWith(0);
+      expect(fragmentOf(usual).has('token')).toBe(true);
+
+      const answers: string[] = [];
+      for (const [index, call] of calls.entries()) {
+        const { world, response } = await signInWith(index + 1);
+        answers.push(`${call}: ${response.headers.get('location')}`);
+        // And the next sign-in completes, as after any other failure of these steps.
+        expect((await world.signIn()).jwt).not.toBeNull();
+      }
+      expect(answers).toEqual(calls.map((call) => `${call}: ${TEST_FRONTEND_URL}#error=SYNC_SETUP_FAILED`));
+    }, 60_000);
+
+    test('the tokens that step 7 stored are kept, and the account stays active', async () => {
+      const world = createApiWorld();
+      world.graph.intercept((request) => (request.path === INBOX_MESSAGES ? refused : undefined));
+
+      const { response } = await world.signIn();
+
+      expectError(response, 'SYNC_SETUP_FAILED');
+      const row = accountRow(world);
+      expect(row.status).toBe('active');
+      const issued = world.microsoft.issued[0];
+      expect(
+        openSealedTokenCache(row.token_cache_ciphertext ?? '', row.id, world.env.ENCRYPTION_KEY ?? ''),
+      ).toContain(issued.refreshToken ?? 'no-refresh-token');
     });
 
     test('the failure is logged with the account and with Graph\'s code, and without Graph\'s words', async () => {
@@ -1073,6 +1941,43 @@ describe('GET /api/v1/auth/microsoft/callback (4.1)', () => {
           expect(log).not.toContain(secret);
         }
       });
+    });
+
+    // The world gives the engine a log of its own. What reaches the console went around it.
+    test('no secret goes to the console, past the log: no JWT, cookie, token or setting', async () => {
+      const written: string[] = [];
+      for (const method of ['debug', 'error', 'info', 'log', 'warn'] as const) {
+        // `format` makes the text that the console would print, also of an object or an error.
+        jest.spyOn(console, method).mockImplementation((...given: unknown[]) => {
+          written.push(format(...given));
+        });
+      }
+      const world = createApiWorld();
+
+      const attempt = await begin(world);
+      const jwt = fragmentOf(await finish(world, attempt)).get('token');
+      await world.settled();
+      // A JWT and a cookie that hold, and one of each that does not.
+      for (const sent of [`${jwt}`, `${jwt}x`]) {
+        await world.call(world.handlers.folders, 'GET', FOLDER_LIST, { jwt: sent });
+      }
+      const next = await begin(world);
+      await world.callback({ code: next.code, state: next.state }, `${next.cookie}x`);
+
+      const { env, microsoft } = world;
+      const secrets = [
+        jwt,
+        ...[attempt, next].map(({ cookie }) => cookie.slice('vm_oauth='.length)),
+        ...microsoft.issued.flatMap((tokens) => Object.values(tokens)),
+        env.MICROSOFT_CLIENT_SECRET,
+        env.SUPABASE_SERVICE_ROLE_KEY,
+        env.JWT_SECRET,
+        env.ENCRYPTION_KEY,
+        env.CRON_SECRET,
+      ];
+      // Every secret of the list exists, and none of them was written.
+      const text = written.join('\n');
+      expect(secrets.filter((secret) => !secret || text.includes(secret))).toEqual([]);
     });
 
     test('the address of a failure carries the code and nothing else', async () => {

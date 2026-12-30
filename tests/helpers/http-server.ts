@@ -38,9 +38,7 @@ import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http
 import { join } from 'node:path';
 
 import type { Handlers } from '../../src/handlers';
-
-/** The root of the repository. */
-export const ROOT = join(__dirname, '..', '..');
+import { ROOT } from './repository';
 
 /** The files of `api/` (8.5), and the handler that each one exports. */
 export const FUNCTION_FILES: ReadonlyArray<readonly [file: string, handler: keyof Handlers]> = [

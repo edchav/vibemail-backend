@@ -12,6 +12,7 @@ import {
   needNewSignIn,
   signInAndCatchUp,
   storedSubscription,
+  throughTheWaits,
 } from '../helpers/sync-world';
 import type { SyncWorld } from '../helpers/sync-world';
 import { untouchable } from '../helpers/webhook-world';
@@ -227,6 +228,27 @@ describe('the daily run (5.13)', () => {
     }
   });
 
+  it('takes the accounts that there are when it starts, also one that signed in after an earlier run', async () => {
+    let listed: string[] = [];
+    const world = await withMailboxes(2, (options) => ({
+      ...options,
+      accounts: { ...options.accounts, listIds: async () => listed },
+    }));
+    const [first, later] = world.accounts;
+    listed = [first.accountId];
+    expect(await world.run()).toEqual(counts(1, 0, 0, 0));
+    const sent = later.graph.requests.length;
+
+    // The second account signs in. The next run can come to the same instance of the function.
+    listed = [first.accountId, later.accountId];
+
+    expect(await world.run()).toEqual(counts(2, 0, 0, 0));
+    expect(sentTo(later, sent)).toEqual([
+      `PATCH ${SUBSCRIPTIONS}/${subscriptionOf(later)}`,
+      `GET ${FOLDER_TREE}`,
+    ]);
+  });
+
   it('counts an id that the list names and that is no account any more as skipped', async () => {
     const gone = randomUUID();
     const world = await withMailboxes(1, (options) => ({
@@ -369,6 +391,39 @@ describe('the daily run (5.13)', () => {
       },
       finished(1, 0, 1, 0),
     ]);
+  });
+
+  it('comes to the last account of the list, however many there are before it', async () => {
+    // Ids that are no account any more are skipped at once, so they make a long list cheap.
+    const before = Array.from({ length: 1_500 }, () => randomUUID());
+    const world = await withMailboxes(1, (options) => ({
+      ...options,
+      accounts: {
+        ...options.accounts,
+        listIds: async () => [...before, ...(await options.accounts.listIds())],
+      },
+    }));
+
+    expect(await world.run()).toEqual(counts(1, 0, 0, before.length));
+  });
+
+  it('goes through every account, however long the ones before it took', async () => {
+    // Together less than the five minutes that a function runs (5.10). More is out of scope (9).
+    const seconds = [140, 140, 0];
+    const world = await withMailboxes(3, (options) => ({
+      ...options,
+      mailbox: (accountId) => {
+        jest.setSystemTime(Date.now() + (seconds.shift() ?? 0) * 1_000);
+        return options.mailbox(accountId);
+      },
+    }));
+
+    jest.useFakeTimers();
+    try {
+      expect(await throughTheWaits(world.run())).toEqual(counts(3, 0, 0, 0));
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('takes the accounts one after another, in the order of the list', async () => {
@@ -545,6 +600,20 @@ describe('the daily run (5.13)', () => {
       },
       finished(1, 0, 1, 0),
     ]);
+  });
+
+  it('writes its lines at every run, also when the run before wrote the same ones', async () => {
+    const world = await withMailboxes(1);
+    world.accounts[0].graph.intercept((request) => (isRenewal(request) ? refused : undefined));
+    const events = (): string[] => world.logged.map((line) => line.event);
+
+    await world.run();
+    const ofOneRun = events();
+    // The next day's run can come to the same instance of the function.
+    await world.run();
+
+    expect(ofOneRun).toEqual(['daily-run-step-failed', 'daily-run-finished']);
+    expect(events()).toEqual([...ofOneRun, ...ofOneRun]);
   });
 
   it('writes no token, no clientState, no secret and nothing of the mail to the log (3.7)', async () => {
@@ -774,6 +843,30 @@ describe('the cron endpoint (4.9)', () => {
       { level: 'error', event: 'request-failed', fields: { failure: 'Error', message: AWAY } },
     ]);
     expect(requestsSoFar(world)).toEqual(sent);
+  });
+
+  it('does the run at the next call, although the last one could not go through the accounts', async () => {
+    let away = true;
+    const world = await withMailboxes(1, (options) => ({
+      ...options,
+      accounts: {
+        ...options.accounts,
+        listIds: async () => {
+          if (away) {
+            throw new Error(AWAY);
+          }
+          return options.accounts.listIds();
+        },
+      },
+    }));
+    expect((await world.call()).status).toBe(500);
+    away = false;
+
+    // It can come to the same instance of the function.
+    const response = await world.call();
+
+    expect(response.status).toBe(200);
+    expect(await bodyOf(response)).toEqual({ data: counts(1, 0, 0, 0), meta: {} });
   });
 
   it('answers 200 with every account failed when the store fails for each of them after the list was read', async () => {
