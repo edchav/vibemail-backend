@@ -13,7 +13,7 @@
     "build": "npx tsc",
     "test": "jest --runInBand",
     "test:db": "jest --runInBand --config jest.db.config.js",
-    "dev": "ts-node src/index.ts"
+    "dev": "npm run build && node --env-file=.env dist/scripts/dev.js"
   },
   "repository": {
     "type": "git",
@@ -36,6 +36,7 @@
     "@supabase/supabase-js": "^2.120.1",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.12",
+    "@vercel/functions": "^4.0.10",
     "jsonwebtoken": "^9.0.3",
     "ts-node": "^10.9.2",
     "typescript": "^7.0.2"

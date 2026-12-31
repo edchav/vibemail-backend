@@ -11,7 +11,7 @@ import type { WebhookWorld } from '../helpers/webhook-world';
 // The webhook as Microsoft meets it (CONTRACT.md 4.8): the validation handshake, the answer to
 // any other method, the two rows of its error table, the check of each item's clientState, and
 // what is done before the 202. What the work after the 202 does is in webhook-logic.test.ts.
-// The handler is called with a web-standard Request, as its function file will call it (8.5).
+// The handler is called with a web-standard Request, as the platform calls a function (8.5).
 // Microsoft is faked at the HTTP boundary (2.2) and the stores are in memory.
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

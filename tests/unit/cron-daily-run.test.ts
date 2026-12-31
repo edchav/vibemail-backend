@@ -106,8 +106,8 @@ const messagesOf = (world: CronWorld, account: SyncWorld): string =>
 /**
  * What a call of a schedule with a path carries besides the secret. The names are those that the
  * local scheduler of the Vercel CLI writes (69.2.0, read in its code), which also sets
- * `ce-source` and headers that start with `ce-vss`. A call that arrives at a function has not
- * been seen: the stub check of 8.5 has not run.
+ * `ce-source` and headers that start with `ce-vss`. The stub check of 8.5 saw such a call arrive
+ * at a function with all of these. A call to a deployment has not been seen.
  */
 const headersOfASchedule = (): Record<string, string> => ({
   'user-agent': 'vercel-cron/1.0',

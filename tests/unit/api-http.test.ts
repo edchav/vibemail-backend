@@ -41,9 +41,10 @@ import { TEST_FRONTEND_ORIGIN } from '../helpers/test-env';
 import type { TestEnv } from '../helpers/test-env';
 
 // The engine over HTTP, at the paths the contract gives its functions (CONTRACT.md 8.5). The
-// handlers are the ones the function files export. They stand behind a local server that routes
-// as Vercel's documentation says Vercel does, with the rewrites of the repository's
-// `vercel.json`, and supertest calls them. What every endpoint has to do alike is tested here:
+// handlers are the ones the function files export, on the stores and the faked Microsoft of a
+// test. They stand behind the server that `npm run dev` starts, which routes as Vercel's
+// documentation says Vercel does, with the rewrites of the repository's `vercel.json`, and
+// supertest calls them. What every endpoint has to do alike is tested here:
 // the routes (section 4), the JWT (3.2), the headers for cross-origin calls (C-7), the error
 // envelope (C-1), and the answer to settings that cannot be read (8.1). The last group sends,
 // for every row of every error table of section 4, a request that is answered with that row
@@ -235,32 +236,28 @@ describe('the files of 8.5', () => {
     }
   });
 
-  test('the files of api/ are files of the table, and none has a parameter in its name', () => {
+  test('the files of api/ are the files of the table, and none has a parameter in its name', () => {
     const files = filesBelow('api');
 
-    expect(files).toContain('api/not-found.ts');
-    expect(files.filter((file) => !FUNCTION_FILES.some(([known]) => known === file))).toEqual([]);
+    expect([...files].sort()).toEqual(FUNCTION_FILES.map(([file]) => file).sort());
     // Vercel matches such a file only after the rewrites, and the last one would take its requests.
     expect(files.filter((file) => /[[\]]/.test(file))).toEqual([]);
   });
 
-  // The test server gives a path to a handler by the table, whether the file of the function
-  // is written or not. Seven files are not: each gives its handler the stores on Supabase and
-  // `waitUntil` (7.2), and they wait for the package that has the second and for the stub check
-  // (8.5). A store in memory never goes behind a function file. The day one of the seven is
-  // written, this list has to say so.
-  test('the files of the table are in api/, but for the seven that are not written yet', () => {
-    const files = filesBelow('api');
+  // Every instance of a function would have a store in memory to itself, and lose it. So a function
+  // file imports what it is made of and nothing else: the handlers, the stores on Supabase and
+  // `waitUntil` (7.2). The one for unknown paths needs none of them.
+  test('a function file imports the handlers, the stores on Supabase and waitUntil, and nothing else', () => {
+    const files = filesBelow('api').filter((file) => file !== 'api/not-found.ts');
+    const upFrom = (file: string): string => '../'.repeat(file.split('/').length - 1);
 
-    expect(FUNCTION_FILES.map(([file]) => file).filter((file) => !files.includes(file))).toEqual([
-      'api/v1/auth/microsoft/login.ts',
-      'api/v1/auth/microsoft/callback.ts',
-      'api/v1/messages/index.ts',
-      'api/v1/messages/item.ts',
-      'api/v1/folders.ts',
-      'api/webhook/graph.ts',
-      'api/cron/maintenance.ts',
-    ]);
+    expect(files).toHaveLength(7);
+    for (const file of files) {
+      expect([file, namedIn(file).sort()]).toEqual([
+        file,
+        [`${upFrom(file)}src/db`, `${upFrom(file)}src/handlers`, '@vercel/functions'],
+      ]);
+    }
   });
 
   test('api/not-found.ts exports its handler in the form of a function file', async () => {
@@ -286,7 +283,7 @@ describe('the files of 8.5', () => {
     ]);
   });
 
-  test('the test server reads the sources of the rewrites as Vercel documents them', () => {
+  test('the local server reads the sources of the rewrites as Vercel documents them', () => {
     expect(patternOf('/api/v1/messages/:id').test('/api/v1/messages/abc')).toBe(true);
     expect(patternOf('/api/v1/messages/:id').test('/api/v1/messages/a%2Fb')).toBe(true);
     expect(patternOf('/api/v1/messages/:id').test('/api/v1/messages/')).toBe(false);
@@ -505,10 +502,12 @@ describe('after a rewrite a function sees the path and the query that were sent 
   });
 });
 
-// The test server reads the path of a request once: it routes by the path that the function is
+// The local server reads the path of a request once: it routes by the path that the function is
 // handed. A test therefore never shows a function at a path that the server took for another
-// one. What Vercel does with the paths below has not been tried (8.5).
-describe('the test server routes by the path that the function is handed (8.5)', () => {
+// one. `vercel dev` does otherwise with three of the forms below: a `//`, a `..`, and a slash at
+// the end (the header of `scripts/local-server.ts` says how). What a deployment does with any of
+// the paths has not been tried (8.5).
+describe('the local server routes by the path that the function is handed (8.5)', () => {
   /** A handler that tells which function was asked, and what it was handed. */
   const telling =
     (name: string): Handler =>
@@ -626,16 +625,17 @@ describe('the test server routes by the path that the function is handed (8.5)',
 
     expect(answer).toEqual({
       status: 400,
-      text: 'The test server takes a request target that starts with a slash.',
+      text: 'This server takes a request target that starts with a slash.',
     });
   });
 });
 
 describe('a function answers at the paths of the contract alone', () => {
-  // Where else the platform serves the file of a function has not been tried (8.5): under the
-  // name of the file, with the ending of the file, with a slash at the end. Wherever that is,
-  // a path that is none of the contract gets the answer of every such path, before anything
-  // else is looked at: the method, the JWT, the body.
+  // `vercel dev` asks a function at more paths than the contract has for it: under the name of
+  // its file, with the ending of the file, with a slash at the end (8.5). What a deployment does
+  // there has not been tried. Wherever a function is asked, a path that is none of the contract
+  // gets the answer of every such path, before anything else is looked at: the method, the JWT,
+  // the body.
   let signed: SignedIn;
   beforeAll(async () => {
     signed = await withTheLunch();
@@ -898,8 +898,8 @@ describe('a function answers at the paths of the contract alone', () => {
   });
 
   // The list and a single message have a function file each (8.5), and which of the two a path
-  // reaches is the platform's matter. The file of the list is `index.ts`: should the platform
-  // serve it under that name too, the function of the list gets `/api/v1/messages/index`, and
+  // reaches is the platform's matter. The file of the list is `index.ts`, and `vercel dev`
+  // serves it under that name too: the function of the list gets `/api/v1/messages/index`, and
   // by section 4 that is the path of a message, the one with the id "index". Ids are opaque
   // (3.1). So each of the two functions answers every path of the messages as the contract has
   // it, and the answer does not depend on which of them the platform asked.
@@ -1821,8 +1821,8 @@ describe('the cron endpoint over HTTP (4.9)', () => {
     expect(world.storesAskedFor()).toBe(0);
   });
 
-  // L12 (7.7), as far as a test goes. The check itself is the owner's: a real mailbox, and
-  // `vercel schedules invoke maintenance --local` beside a running `vercel dev`.
+  // L12 (7.7), as far as a test goes. The check itself is the owner's: a real mailbox, and the
+  // same request to the local server (2.3).
   test('after the run the folder list has the new name of a folder that was renamed in Outlook (L12)', async () => {
     const { world, jwt, accountId } = await signedIn({}, ({ graph }) => {
       graph.addFolder({ id: 'projects-id', displayName: 'Projects' });

@@ -8,9 +8,9 @@
  *
  * Three rules here are this file's, and not the contract's:
  *
- * - The engine's address is looked for in `.env` as well as in `.env.local` (8.1 names the
- *   second alone). A working tree that keeps the engine's variables in `.env` would otherwise
- *   let the tests onto the development database unnoticed.
+ * - The engine's address is looked for in `.env.local` as well as in `.env` (8.1 names the
+ *   second alone). A working tree that keeps the engine's variables beside those of the tests
+ *   would otherwise let the tests onto the development database unnoticed.
  * - Two spellings of one address count as one address, so that a `/` at the end, `http` for
  *   `https`, an address of the engine that lacks its scheme, a dot at the end of the host, or
  *   another name for this machine (`localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`) does not get

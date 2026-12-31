@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { STATUS_CODES } from 'node:http';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 
+import { portOf } from '../../scripts/dev';
 import type { Stores } from '../../src/handlers';
 import {
   CALLBACK_PATH,
@@ -16,8 +17,8 @@ import {
 import type { ApiWorld, ApiWorldOptions } from '../helpers/api-world';
 import { graphError } from '../helpers/fake-graph';
 import { AUTHORIZE_ENDPOINT } from '../helpers/fake-microsoft';
-import { FUNCTION_FILES, functionAt } from '../helpers/http-server';
-import { ROOT } from '../helpers/repository';
+import { functionAt } from '../helpers/http-server';
+import { ROOT, textOf } from '../helpers/repository';
 import { addMail, throughTheWaits } from '../helpers/sync-world';
 
 // The Postman collection of the API (`docs/vibemail-api.postman_collection.json`), held against
@@ -47,9 +48,8 @@ import { addMail, throughTheWaits } from '../helpers/sync-world';
 // file the same way is not shown here: it is not run.
 //
 // The answers are those of the handlers. A request reaches its handler by the table of the
-// function files of 8.5, and seven of those files are not written yet: they wait for
-// `@vercel/functions` and for the stub check. So no engine that runs serves these endpoints yet.
-// The collection says so, and a test below holds it to that for as long as it is so.
+// function files of 8.5, on the stores and the faked Microsoft of a test. That the files export
+// these handlers is shown in `function-files.test.ts`.
 //
 // The file is kept by hand, and the tests allow it only the keys that it has, so that what a
 // request sends stays plain to read. An export from the Postman app would not pass them as it
@@ -1059,24 +1059,23 @@ describe('the file of the collection', () => {
     }
   });
 
-  // The answers of the collection are those of the handlers. Nothing serves a handler whose
-  // function file is not written (8.5). So the collection says that no endpoint is served while
-  // no such file is there, and that files are not written for as long as one is missing. The
-  // day that ends, this test fails until the note is changed or gone.
-  test('says that no endpoint is served yet while that is so, and no longer', () => {
-    const files = FUNCTION_FILES.filter(([, handler]) => handler !== 'notFound').map(([file]) => file);
-    const missing = files.filter((file) => !existsSync(join(ROOT, file)));
-    const { description } = collection().info;
+  // The requests go to `baseUrl`, so the engine has to be there once it is started as the
+  // description says (8.5).
+  test('says how to start the engine that its requests go to', () => {
+    const { scripts } = JSON.parse(textOf('package.json')) as { scripts: Record<string, string> };
 
-    expect(description.includes('**No endpoint is served yet.**')).toBe(missing.length === files.length);
-    expect(description.includes('(CONTRACT.md 8.5) are not written yet')).toBe(missing.length > 0);
+    expect(collection().info.description).toContain('`npm run dev`');
+    expect(scripts).toHaveProperty('dev');
+    expect(VARIABLES.get('baseUrl')).toBe(`http://localhost:${portOf({})}`);
   });
 
-  // Every endpoint of section 4 has its handler. While some had none, their requests and their
-  // folders said so, and such a note must not stay behind in a description.
+  // Every endpoint of section 4 has its handler and its function file. While some had none, the
+  // collection said so, and such a note must not stay behind in a description.
   test('says of no endpoint that it is not built', () => {
     const text = fileText();
 
+    expect(text).not.toMatch(/not written yet/i);
+    expect(text).not.toMatch(/no endpoint is served/i);
     expect(text).not.toMatch(/not built/i);
     expect(text).not.toMatch(/once the endpoint is built/i);
     expect(text).not.toMatch(/until the endpoint is built/i);

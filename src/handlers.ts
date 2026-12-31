@@ -184,10 +184,10 @@ export function createHandlers(options: HandlersOptions): Handlers {
 
   /**
    * A function that answers at its own paths alone: every other path is no route (section 4),
-   * and is answered so before the method, the settings, the JWT or the body is looked at. Where
-   * else the platform serves the file of a function has not been tried (8.5): under the name of
-   * the file, with the ending of the file, with a slash at the end. With this check it does not
-   * matter.
+   * and is answered so before the method, the settings, the JWT or the body is looked at. A
+   * function is asked at other paths too: `vercel dev` hands it the path of its file with the
+   * ending `.ts`, or with a slash at the end (8.5). What a deployment does there has not been
+   * tried. With this check it does not matter.
    */
   const at =
     (paths: readonly string[], handler: Handler): Handler =>
@@ -211,11 +211,10 @@ export function createHandlers(options: HandlersOptions): Handlers {
 
   /**
    * The list and a single message have a function file each (8.5). Which of the two a path
-   * reaches is the platform's matter, and has not been tried: the file of the list is
-   * `index.ts`, and should the platform serve it under that name too, the function of the list
-   * is asked at `/api/v1/messages/index`. By section 4 that is the path of a message, the one
-   * with the id "index". So both files get this one handler, which answers every path of the
-   * messages as the contract has it, and any other path as no route.
+   * reaches is the platform's matter. The file of the list is `index.ts`, and `vercel dev` asks
+   * its function at `/api/v1/messages/index` too (8.5). By section 4 that is the path of a
+   * message, the one with the id "index". So both files get this one handler, which answers
+   * every path of the messages as the contract has it, and any other path as no route.
    */
   const messages: Handler = (request) => {
     const { pathname } = new URL(request.url);

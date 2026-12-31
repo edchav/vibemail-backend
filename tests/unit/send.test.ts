@@ -19,7 +19,7 @@ import { openSealedTokenCache, sealTokenCache } from '../helpers/sealed-token-ca
 import { throughTheWaits } from '../helpers/sync-world';
 
 // The logic behind POST /api/v1/messages (CONTRACT.md 4.3). The handler is called with a
-// web-standard Request, as its function file will call it (8.5), and for the account that the
+// web-standard Request, as the platform calls a function (8.5), and for the account that the
 // JWT check has let through (3.2): that check is no part of this logic, so a test names the
 // account.
 // Microsoft is faked at the HTTP boundary (2.2): the engine's token layer, its Graph mailbox
@@ -101,8 +101,7 @@ async function createSendWorld(
       },
     }),
   );
-  // As the function file will have it: one wrapper turns what a handler throws into a
-  // response (3).
+  // As at every endpoint: one wrapper turns what a handler throws into a response (3).
   const call: SendWorld['call'] = (request, accountId = world.accountId) =>
     withErrors(
       (incoming) => send(incoming, accountId),

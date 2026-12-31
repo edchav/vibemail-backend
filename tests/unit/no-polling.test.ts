@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebhookWorld } from '../helpers/webhook-world';
@@ -357,8 +357,8 @@ describe('no polling (5.10)', () => {
 describe('the timers that the engine makes (5.10)', () => {
   const ROOT = join(__dirname, '..', '..');
 
-  /** The folders whose code is deployed: the logic, and the function files (8.5). */
-  const FOLDERS = ['src', 'api'];
+  /** The folders of the engine's code: the logic, the function files and the local server (8.5). */
+  const FOLDERS = ['src', 'api', 'scripts'];
 
   /** A file that holds code, whatever it is written in. */
   const IS_CODE = /\.[cm]?[jt]sx?$/;
@@ -423,10 +423,6 @@ describe('the timers that the engine makes (5.10)', () => {
   it('are the ones that this list names', () => {
     const found: Record<string, string[]> = {};
     for (const folder of FOLDERS) {
-      // Git keeps no empty folder, so `api/` is not there before its first function file.
-      if (!existsSync(join(ROOT, folder))) {
-        continue;
-      }
       for (const file of readdirSync(join(ROOT, folder), { encoding: 'utf8', recursive: true })) {
         // A folder can have the name of a code file.
         if (!IS_CODE.test(file) || !statSync(join(ROOT, folder, file)).isFile()) {

@@ -52,7 +52,7 @@ describe('the log on the console', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  // A function file will give the handlers no log, and the tests of the endpoints give them one of
+  // A function file gives the handlers no log, and the tests of the endpoints give them one of
   // their own. This one shows where the lines go when the engine runs.
   test('is where the handlers write when they are given no log of their own', async () => {
     const written: string[] = [];

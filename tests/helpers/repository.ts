@@ -16,8 +16,11 @@ export function filesBelow(folder: string): string[] {
   );
 }
 
-/** Every file of the engine: the logic in `src/`, and the function files in `api/` (8.5). */
-export const engineFiles = (): string[] => [...filesBelow('src'), ...filesBelow('api')];
+/**
+ * Every file of the engine: the logic in `src/`, the function files in `api/`, and the programs of
+ * the owner's machine in `scripts/` (8.5).
+ */
+export const engineFiles = (): string[] => ['src', 'api', 'scripts'].flatMap(filesBelow);
 
 /** The text of a file, named by its path from the root. */
 export const textOf = (file: string): string => readFileSync(join(ROOT, file), 'utf8');
