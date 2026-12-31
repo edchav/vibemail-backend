@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.7, 2026-12-31. It adds one decision of the owner to version 1.6: the engine no longer asks for the folders `clutter` and `scheduled` by name, because that most likely made Outlook create them at the first live sign-in (D38). In a mailbox that has them, they now count as the user's own folders (5.1).
+Version 1.8, 2026-12-31. It adds one decision of the owner to version 1.7: the production deployment and the engine on the owner's machine share one database, one app registration and one `ENCRYPTION_KEY` (8.2, 8.3, D39). The database tests keep a database of their own.
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D38) are the owner's decisions.
+- (D1) to (D39) are the owner's decisions.
 
 ## Contents
 
@@ -1406,7 +1406,7 @@ The checks of units 2 to 7 need a real sign-in and real tables, so they run in t
 
 1. The server session finishes the unit. `npm test`, `npm run test:db`, the linter and the type check pass, the work is committed, and the session gives the owner the steps of the check.
 2. The development database carries the draft migrations that the unit needs (8.2).
-3. The owner starts the engine with `npm run dev` (8.5) in the server session's working tree, or asks the session to. It runs against the development database (8.3) with the development app registration. For every check from unit 4 on, the owner's tunnel is running as well.
+3. The owner starts the engine with `npm run dev` (8.5) in the server session's working tree, or asks the session to. It runs against the development database (8.3) with the app registration of 8.2. For every check from unit 4 on, the owner's tunnel is running as well.
 4. The owner runs the check and confirms it (8.4). The server session then starts the next unit.
 
 Rules for the checks:
@@ -1458,24 +1458,27 @@ Where the values come from:
 
 Each item says when it is first needed. The units are those of `build_sequence.md` (7.7), and the gates are those of 7.3.
 
-- **A Microsoft Entra app registration** whose supported account types include personal Microsoft accounts, with a Web platform, a client secret, and a redirect URI equal to `MICROSOFT_REDIRECT_URI`. Microsoft requires an exact match. Use one registration for local development (`http://localhost:<port>`) and another for production. Graph allows only one subscription with the same change types and resource, so two environments that share a registration and a mailbox would take the subscription from each other. The development registration is needed before the check of unit 2, and the production one before gate 3.
-- **A database for each environment** (8.3). The development and test databases are needed in unit 2. They carry the `schema` branch's draft migrations, which are applied before that unit's check and again whenever they change. Neither holds anything that must be kept, so both can be emptied and rebuilt. Migrations are applied with the Supabase CLI. It reaches a hosted project through a sign-in of its own, which the owner does with `supabase login`, and uses none of the variables in 8.1. `npm run db:push` changes the hosted project that the working tree is linked to, so only the development project is ever linked. Any other database is named with `--remote=<ref>`, and production also needs the owner's approval (8.4). The production database, with the merged migrations, is needed before gate 3.
+- **A Microsoft Entra app registration** whose supported account types include personal Microsoft accounts, with a Web platform, a client secret, and a redirect URI equal to `MICROSOFT_REDIRECT_URI`. Microsoft requires an exact match. Local development and production use the same registration (D39), so it carries the redirect URI of each: one at `http://localhost:<port>`, needed before the check of unit 2, and one at the address of the deployment, needed before gate 3.
+- **Two databases** (8.3): the one that local development and production share, and the one for the database tests. Both are needed in unit 2. They carry the `schema` branch's draft migrations, which are applied before that unit's check and again whenever they change. Until the engine is deployed, neither holds anything that must be kept, so both can be emptied and rebuilt. Gate 3 needs the merged migrations on the shared one. From then on it is the database of production, and every migration of it needs the owner's approval (8.4). Migrations are applied with the Supabase CLI. It reaches a hosted project through a sign-in of its own, which the owner does with `supabase login`, and uses none of the variables in 8.1. `npm run db:push` changes the hosted project that the working tree is linked to, and only the shared project is ever linked. Any other database is named with `--remote=<ref>`.
 - **A Vercel project** with the variables above as its Production variables, needed before gate 3. Browsers and Microsoft must be able to reach the production deployment without signing in to Vercel. A local run uses neither the project nor its variables (8.1).
-- **A public HTTPS tunnel** to the local server (8.5), running for every check from unit 4 on and for the local live check. Microsoft only delivers notifications to a public HTTPS URL. Use a tunnel whose address stays the same. If the address changes, update `GRAPH_WEBHOOK_URL`, empty the development database and sign in again, because the stored subscription still points at the old address and the engine keeps it until it expires (5.4).
+- **A public HTTPS tunnel** to the local server (8.5), running for every check from unit 4 on and for the local live check. Microsoft only delivers notifications to a public HTTPS URL. Use a tunnel whose address stays the same. If the address changes, update `GRAPH_WEBHOOK_URL`, take the stored subscription out of the database and sign in again (8.3), because that subscription still points at the old address and the engine keeps it until it expires (5.4).
 - **A test mailbox**, needed before the check of unit 2. From unit 3 on it needs at least one folder nested two levels deep, with mail in it.
 
-### 8.3 One database per environment
+### 8.3 The databases
 
-Environments never share a database. **(A25)**
+Production and local development share one database (D39). The database tests have their own. **(A25)**
 
-| Environment | Database | Used by |
+| Database | What it is | Used by |
 |---|---|---|
-| Production | A Supabase project | The Vercel deployment |
-| Development | A second Supabase project, or the Supabase CLI's local stack | Local runs, the unit checks (7.7) and the local live check (2.3) |
-| Test | A Supabase instance of its own, which the tests may empty: another hosted project, or the Supabase CLI's local stack when development does not use it | `npm run test:db` |
+| Shared | One hosted Supabase project | The Vercel deployment, local runs, the unit checks (7.7) and the local live check (2.3) |
+| Test | A Supabase instance of its own, which the tests may empty: another hosted project, or the Supabase CLI's local stack | `npm run test:db` |
 
-- Production and development also have their own app registration (8.2), `JWT_SECRET`, `ENCRYPTION_KEY` and `CRON_SECRET`.
-- The engine needs this to work. A refresh token works only with the app registration that obtained it, and a stored token cache decrypts only with the key that encrypted it. On a shared database, production's daily run would fail to refresh the development account's tokens.
+Where this contract speaks of the development database or of the production database, it means the shared one.
+
+- **What both engines have in common.** They use one app registration (8.2) and one `ENCRYPTION_KEY`. A refresh token works only with the app registration that obtained it, and a stored token cache decrypts only with the key that encrypted it. With another registration or another key, one engine could not use the tokens that the other has stored, and production's daily run would fail.
+- **What each has for itself.** Its own `JWT_SECRET`, so that a token of one engine does not open the other; its own `CRON_SECRET`; and its own `MICROSOFT_REDIRECT_URI`, `GRAPH_WEBHOOK_URL` and `FRONTEND_URL`.
+- **New mail is announced to one of them.** An account has one subscription, and it points at the engine that created it. A sign-in on the other engine keeps it (5.4). That engine gets no notifications, and reads the new mail from the shared database. When the subscription has ended, the engine that creates the next one gets the notifications from then on. To move a live subscription to the other engine, set `subscription_id`, `subscription_expires_at` and `client_state_hash` in the account's row of `sync_states` to null, and sign in there.
+- **Emptying the shared database** empties what the deployment serves, and every account has to sign in again. Once the engine is deployed, it is done only when the owner says so. That holds for the checks that start with it as well (2.3, 7.7).
 - `npm run test:db` connects with the three `TEST_SUPABASE_…` variables and nothing else. It refuses to run when one of them is missing, or when `TEST_SUPABASE_URL` is equal to `SUPABASE_URL`.
 - The test database is a Supabase instance and not a plain PostgreSQL server, because unit 8 of `build_sequence.md` asks for a live Supabase instance (D11). "Live" is read as real and running, so the database tests meet the same kind of database as production.
 
@@ -1485,7 +1488,7 @@ Some steps need a person, or the owner's accounts. **(A26)**
 
 | Step | Who |
 |---|---|
-| Create the app registrations, the databases and the Vercel project, enter their secrets, and sign in the command line tools of Supabase and Vercel | The owner. A session may prepare the commands and list the values that are needed. It never types, prints or commits a secret. |
+| Create the app registration, the databases and the Vercel project, enter their secrets, and sign in the command line tools of Supabase and Vercel | The owner. A session may prepare the commands and list the values that are needed. It never types, prints or commits a secret. |
 | Apply the `schema` branch's draft migrations to the development and test databases, and empty the development database when a check needs it (7.7, 8.2) | The owner, or the schema session when the owner asks |
 | Link a working tree to the Vercel project with `vercel link`, and run `vercel pull` or `vercel env pull` where a step needs it (8.5) | The owner, or a session when the owner asks |
 | Start the engine with `npm run dev` for a check, and run the tunnel (7.7) | The owner. The server session may start the engine when the owner asks. |
@@ -1632,8 +1635,9 @@ None of these is built, and none is needed for the acceptance criteria.
 | D36 | Seven places were worded as the engine works: a `lifecycleEvent` of `null` (4.8); no wait for a `Retry-After` of more than 60 seconds, and another try after a refused token request (3.4); the two limits of `details` (4.3); and the host `localhost`, in any case and to the letter, for a cookie without `Secure` (3.2). |
 | D37 | On the owner's machine the engine runs on a small server of its own, `npm run dev`, which loads the function files into one process. It was to run under `vercel dev`, as the course's project does. The stub check showed that Microsoft's handshake fails there, and that an answer takes longer than Microsoft allows for a notification. (8.5) |
 | D38 | The engine does not ask for the folders `clutter` and `scheduled` by name, because that most likely makes Outlook create them. In a mailbox that has them, they count as the user's own folders. (5.1) |
+| D39 | The production deployment and the engine on the owner's machine share one Supabase project, one app registration and one `ENCRYPTION_KEY`. Each has its own `JWT_SECRET`, `CRON_SECRET` and addresses, and the database tests keep a database of their own. Before, production and development were to have one of each for themselves. (8.2, 8.3) |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, D33 to D36 on 2026-12-30, and D37 and D38 on 2026-12-31.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, D33 to D36 on 2026-12-30, and D37 to D39 on 2026-12-31.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1663,7 +1667,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 | A22 | Folders reach the UI as a flat list of the synced folders, with `syncedAt` and without counts, up to 100 on a page and ordered by `id`. The message list takes an optional `folderId`. | A nested tree; counts from Graph; one list endpoint per folder; order by name. | A flat list with parent ids is the simplest thing a tree can be built from. Graph's counts would go stale, because folders have no notifications. In an order by name, a folder renamed between two pages could be missed or appear twice. | 4.2, 4.7 |
 | A23 | "The owner's own folders" means: every folder under the root that is not hidden and is not one of 12 named system folders or inside one. | List the user's folders by hand; a pick list. | It needs no configuration and follows the folder tree as it changes. | 5.1 |
 | A24 | The cron endpoint answers when the run has finished: `200` with four counts, even if an account failed. | Answer at once and work in the background; answer `500` when any account failed. | Vercel records the status of every run. A `500` then always means that the run itself broke, and the counts show which accounts need a look. | 4.9, 5.13 |
-| A25 | Production, development and test each have their own database. The database tests use variables of their own. | One Supabase project for everything. | A refresh token works only with the app registration that obtained it, so on a shared database production's daily run would break the development account. The tests need a database they may empty. | 8.3 |
+| A25 | The database tests have a database of their own, and variables of their own. | The database that production and local development share. | The tests need a database they may empty. | 8.3 |
 | A26 | The owner creates the accounts, approves every gate, and does the sign-in and Outlook steps of the live check. | Sessions merge, migrate and deploy on their own once the checks pass. | Those steps are hard to undo, are visible outside the repository, or need the owner's password. | 8.4 |
 | A27 | The provider interface covers the fourteen operations the engine asks of Microsoft, in the engine's own shapes. Webhook payloads are read outside it, and only the Graph implementation is built. | An interface that also reads webhook deliveries; an interface with no fixed list of operations. | Unit 1's check asks for "all required methods", which needs a list to count against. The webhook payloads are already specified as Graph's own. | 7.6 |
 | A28 | How the sessions carry out the build sequence. Unit 1 also makes the toolchain work. Mark-as-read and the read endpoints belong to unit 3, and the callback grows across units 2 to 4. Each function file arrives with its unit, so unit 7 confirms the four core endpoints together and adds nothing. Every check runs on the local server (D37), the checks of units 3 and 4 start from an emptied development database, and the refresh script is committed. | Leave the division to the sessions; start the engine some other way until unit 7. | The build sequence names layers, not endpoints or files, and both sessions need the same answer. The checks of units 2 to 6 need a running engine, and one way of running it locally keeps the unit checks and the live check alike. | 7.7 |
@@ -1728,4 +1732,4 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - That the folder delta at the root returns nested subfolders in one list. Microsoft's guide says it synchronises all mail folders, and live check L3 proves it. If it does not, Graph's per-folder form (`/me/mailFolders/{id}/childFolders/delta`) is the alternative, and the owner amends 5.5. The owner can settle this before the build starts: sign in to Microsoft's Graph Explorer with the mailbox's account, run the request in step 1 of 5.5, and look for a folder that sits inside another folder.
 - That asking for a folder by its well-known name makes Outlook create it. Microsoft's documentation does not say so. It is the most likely reason why Clutter and Snoozed appeared (5.1). If it is right, the other names in 5.1 could do the same, but only these two have been seen.
 - Which change type Graph reports when a message moves between folders. The engine does not depend on it (5.8).
-- That Graph applies its duplicate-subscription rule per app registration. The documentation does not say so. Section 8.2 relies on it when it asks for a separate registration for local development.
+- That Graph applies its duplicate-subscription rule per app registration. The documentation does not say so. If Graph counts the subscriptions of other apps as well, such an app can keep the engine from creating its own, because the engine can delete only those of its own app (5.4).
