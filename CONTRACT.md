@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.6, 2026-12-31. It adds one decision of the owner to version 1.5: on the owner's machine the engine runs on a small server of its own, and no longer under `vercel dev` (D37). The stub check had shown that Microsoft's handshake fails there (8.5). What the engine does has not changed.
+Version 1.7, 2026-12-31. It adds one decision of the owner to version 1.6: the engine no longer asks for the folders `clutter` and `scheduled` by name, because that most likely made Outlook create them at the first live sign-in (D38). In a mailbox that has them, they now count as the user's own folders (5.1).
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D37) are the owner's decisions.
+- (D1) to (D38) are the owner's decisions.
 
 ## Contents
 
@@ -825,13 +825,15 @@ The four counts are explained in 5.13. A run in which an account failed still an
 
 The owner's decision (D7): the Inbox, Archive, and every folder the user created, with subfolders at any depth. Sent Items, Drafts, Deleted Items and Junk Email are not synced.
 
-Graph v1.0 does not say on a folder whether it is the Inbox or Drafts. So the engine asks for each well-known folder by name, `GET /me/mailFolders/{name}?$select=id`, and records which id belongs to which name. A `404` whose code is not one of the two mailbox codes in 3.4 means the mailbox has no such folder.
+Graph v1.0 does not say on a folder whether it is the Inbox or Drafts. So the engine asks for each well-known folder in the table by name, `GET /me/mailFolders/{name}?$select=id`, and records which id belongs to which name. A `404` whose code is not one of the two mailbox codes in 3.4 means the mailbox has no such folder.
 
 | Well-known name | Role |
 |---|---|
 | `msgfolderroot` | The root of the folder tree. It is the parent of every top-level folder and is never synced itself. |
 | `inbox`, `archive` | Synced, and named in the API through `wellKnownName`. |
-| `drafts`, `sentitems`, `deleteditems`, `junkemail`, `outbox`, `conversationhistory`, `syncissues`, `conflicts`, `localfailures`, `serverfailures`, `scheduled`, `clutter`, `searchfolders`, `recoverableitemsdeletions` | Excluded. |
+| `drafts`, `sentitems`, `deleteditems`, `junkemail`, `outbox`, `conversationhistory`, `syncissues`, `conflicts`, `localfailures`, `serverfailures`, `searchfolders`, `recoverableitemsdeletions` | Excluded. |
+
+Two of Microsoft's names are left out on purpose: `clutter`, and `scheduled`, the folder that Outlook shows as Snoozed. After the first live sign-in both were new folders in the owner's Outlook, and asking for them by name is the most likely cause (D38).
 
 **The rule.** A folder is synced when every folder on the path from it up to the root, itself included, is known to the engine, is not hidden, and is not an excluded folder. **(A23)**
 
@@ -839,7 +841,7 @@ What follows from the rule:
 
 - Subfolders are synced at any depth, as long as nothing above them is excluded or hidden.
 - A folder the user deletes in Outlook moves under Deleted Items. It stops being synced, and its messages leave the mirror.
-- Any other folder Outlook shows counts as the user's own, including one that Outlook created.
+- Any other folder Outlook shows counts as the user's own, including one that Outlook created. Clutter and Snoozed are such folders, in a mailbox that has them.
 
 ### 5.2 What the mirror holds
 
@@ -1629,8 +1631,9 @@ None of these is built, and none is needed for the acceptance criteria.
 | D35 | A delta link that Graph answers with `syncStateNotFound` is only a lost link, also with the status `404`: the folder is loaded again, and it is deleted when that shows that it is gone. (5.10) |
 | D36 | Seven places were worded as the engine works: a `lifecycleEvent` of `null` (4.8); no wait for a `Retry-After` of more than 60 seconds, and another try after a refused token request (3.4); the two limits of `details` (4.3); and the host `localhost`, in any case and to the letter, for a cookie without `Secure` (3.2). |
 | D37 | On the owner's machine the engine runs on a small server of its own, `npm run dev`, which loads the function files into one process. It was to run under `vercel dev`, as the course's project does. The stub check showed that Microsoft's handshake fails there, and that an answer takes longer than Microsoft allows for a notification. (8.5) |
+| D38 | The engine does not ask for the folders `clutter` and `scheduled` by name, because that most likely makes Outlook create them. In a mailbox that has them, they count as the user's own folders. (5.1) |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, D33 to D36 on 2026-12-30, and D37 on 2026-12-31.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, D33 to D36 on 2026-12-30, and D37 and D38 on 2026-12-31.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1658,7 +1661,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 | A20 | Limits: 10-second timeouts, 3 attempts for background requests, no wait of more than 60 seconds between them, subject 255 characters, 500 recipients, 1 MB send body. | Other values. | 500 recipients is Exchange Online's per-message limit. The rest are conservative starting points. | 3.4, 4.3 |
 | A21 | The folder tree is refreshed during setup, in every catch-up, when a notification names an unknown folder, and once a day. | A refresh endpoint for the UI; refreshing every few minutes. | Graph cannot push folder changes. These triggers catch new folders as soon as mail lands in them, and the daily run already exists. A rename can take up to a day to show. | 5.5 |
 | A22 | Folders reach the UI as a flat list of the synced folders, with `syncedAt` and without counts, up to 100 on a page and ordered by `id`. The message list takes an optional `folderId`. | A nested tree; counts from Graph; one list endpoint per folder; order by name. | A flat list with parent ids is the simplest thing a tree can be built from. Graph's counts would go stale, because folders have no notifications. In an order by name, a folder renamed between two pages could be missed or appear twice. | 4.2, 4.7 |
-| A23 | "The owner's own folders" means: every folder under the root that is not hidden and is not one of 14 named system folders or inside one. | List the user's folders by hand; a pick list. | It needs no configuration and follows the folder tree as it changes. | 5.1 |
+| A23 | "The owner's own folders" means: every folder under the root that is not hidden and is not one of 12 named system folders or inside one. | List the user's folders by hand; a pick list. | It needs no configuration and follows the folder tree as it changes. | 5.1 |
 | A24 | The cron endpoint answers when the run has finished: `200` with four counts, even if an account failed. | Answer at once and work in the background; answer `500` when any account failed. | Vercel records the status of every run. A `500` then always means that the run itself broke, and the counts show which accounts need a look. | 4.9, 5.13 |
 | A25 | Production, development and test each have their own database. The database tests use variables of their own. | One Supabase project for everything. | A refresh token works only with the app registration that obtained it, so on a shared database production's daily run would break the development account. The tests need a database they may empty. | 8.3 |
 | A26 | The owner creates the accounts, approves every gate, and does the sign-in and Outlook steps of the live check. | Sessions merge, migrate and deploy on their own once the checks pass. | Those steps are hard to undo, are visible outside the repository, or need the owner's password. | 8.4 |
@@ -1723,5 +1726,6 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - That Microsoft writes the spaces of a `validationToken` as `+`. Its documentation does not say, but the requests that people quote in public bug reports have it so. The engine reads `+` and `%20` alike.
 - How Microsoft spells the scopes in the token response for a personal account. The engine works with either spelling (3.3, T1.6).
 - That the folder delta at the root returns nested subfolders in one list. Microsoft's guide says it synchronises all mail folders, and live check L3 proves it. If it does not, Graph's per-folder form (`/me/mailFolders/{id}/childFolders/delta`) is the alternative, and the owner amends 5.5. The owner can settle this before the build starts: sign in to Microsoft's Graph Explorer with the mailbox's account, run the request in step 1 of 5.5, and look for a folder that sits inside another folder.
+- That asking for a folder by its well-known name makes Outlook create it. Microsoft's documentation does not say so. It is the most likely reason why Clutter and Snoozed appeared (5.1). If it is right, the other names in 5.1 could do the same, but only these two have been seen.
 - Which change type Graph reports when a message moves between folders. The engine does not depend on it (5.8).
 - That Graph applies its duplicate-subscription rule per app registration. The documentation does not say so. Section 8.2 relies on it when it asks for a separate registration for local development.
