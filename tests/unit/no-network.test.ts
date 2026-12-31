@@ -260,9 +260,9 @@ describe('where the guard is put in place', () => {
     expect(databaseConfig().setupFilesAfterEnv).toEqual(['<rootDir>/tests/setup.db.ts']);
   });
 
-  // There is no database test yet, so nothing else runs that file. The host is made up here: the
-  // function that finds the real one has its tests in test-database.test.ts, and it looks into the
-  // `.env` files of this working tree, on which `npm test` must not depend.
+  // `npm test` runs no database test, so nothing else in it runs that file. The host is made up
+  // here: the function that finds the real one has its tests in test-database.test.ts, and it looks
+  // into the `.env` files of this working tree, on which `npm test` must not depend.
   test('tests/setup.db.ts lets the host of the test database through and no other, and looks after every test', () => {
     const host = 'the-test-database.invalid';
     const afterEveryTest = jest.spyOn(globalThis, 'afterEach').mockImplementation(() => undefined);

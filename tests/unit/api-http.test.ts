@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 
 import notFoundFunction from '../../api/not-found';
+import { createSupabaseStores } from '../../src/db';
 import type { Handlers, Stores } from '../../src/handlers';
 import type { Handler } from '../../src/middleware/error';
 import {
@@ -23,6 +24,7 @@ import {
 import type { ApiWorld, ApiWorldOptions, SignedIn } from '../helpers/api-world';
 import { AUTHORIZE_ENDPOINT, refusal } from '../helpers/fake-microsoft';
 import { graphError } from '../helpers/fake-graph';
+import { createFakeSupabase } from '../helpers/fake-supabase';
 import {
   FUNCTION_FILES,
   functionAt,
@@ -244,9 +246,10 @@ describe('the files of 8.5', () => {
 
   // The test server gives a path to a handler by the table, whether the file of the function
   // is written or not. Seven files are not: each gives its handler the stores on Supabase and
-  // `waitUntil`, and they wait for both (7.2). A store in memory never goes behind a function
-  // file. The day one of the seven is written, this list has to say so.
-  test('the files of the table are in api/, but for the seven that wait for the stores', () => {
+  // `waitUntil` (7.2), and they wait for the package that has the second and for the stub check
+  // (8.5). A store in memory never goes behind a function file. The day one of the seven is
+  // written, this list has to say so.
+  test('the files of the table are in api/, but for the seven that are not written yet', () => {
     const files = filesBelow('api');
 
     expect(FUNCTION_FILES.map(([file]) => file).filter((file) => !files.includes(file))).toEqual([
@@ -296,6 +299,26 @@ describe('the files of 8.5', () => {
   });
 });
 
+/** The modules that a file names: in an import, in an export, or in a call of `import` or `require`. */
+const namedIn = (file: string): string[] =>
+  [
+    ...textOf(file).matchAll(
+      /\b(?:from|import)\s+['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]/g,
+    ),
+  ].map((found) => found[1] ?? found[2]);
+
+// The secret key passes over Row Level Security, so every use of the client has to be where the
+// filter by account is looked after (6.7).
+describe('only src/db/ knows the database (6.7, 7.2)', () => {
+  test('no other file imports a package of Supabase', () => {
+    const importing = engineFiles().filter((file) =>
+      namedIn(file).some((name) => name.startsWith('@supabase/')),
+    );
+
+    expect(importing).toEqual(['src/db/client.ts']);
+  });
+});
+
 // The handlers hand their work to the provider's interface and hold nothing of Graph (7.6): the
 // provider is the only code that knows Microsoft's packages and the hosts that it asks. One
 // file builds the provider, the composition. The reader of the settings takes from it the type
@@ -304,13 +327,6 @@ describe('only the provider knows Microsoft (7.6)', () => {
   const OUTSIDE = engineFiles()
     .filter((file) => !file.startsWith('src/providers/'))
     .sort();
-  /** The modules that a file names: in an import, in an export, or in a call of `import` or `require`. */
-  const namedIn = (file: string): string[] =>
-    [
-      ...textOf(file).matchAll(
-        /\b(?:from|import)\s+['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]/g,
-      ),
-    ].map((found) => found[1] ?? found[2]);
 
   test('the scan reads the files of the engine, the handlers among them', () => {
     expect(OUTSIDE).toEqual(
@@ -356,9 +372,18 @@ describe('only the provider knows Microsoft (7.6)', () => {
   });
 });
 
-describe('the engine over HTTP, from the sign-in on (4.1 to 4.8)', () => {
-  test('a user signs in, reads the mirror, marks a message read, sends one, and gets a new one', async () => {
-    const world = createApiWorld();
+describe('the engine over HTTP, from the sign-in on (4.1 to 4.9)', () => {
+  // The same story on either version of the stores (7.2). The database of the second one is faked.
+  const database = createFakeSupabase();
+
+  test.each<[string, ApiWorldOptions]>([
+    ['in memory', {}],
+    [
+      'on Supabase',
+      { stores: () => createSupabaseStores(database.settings, { fetch: database.fetch }) },
+    ],
+  ])('a user signs in, reads the mirror, marks a message read, sends one, and gets a new one: stores %s', async (_version, options) => {
+    const world = createApiWorld(options);
     const inbox = addMail(world.graph, 'inbox-id', 3);
     addMail(world.graph, 'archive-id', 1);
     const [oldest, middle, newest] = inbox;
@@ -431,8 +456,14 @@ describe('the engine over HTTP, from the sign-in on (4.1 to 4.8)', () => {
     const after = await call(world, 'get', `${MESSAGES}?pageSize=1`, { jwt });
     expect((after.body as Page).data.map((message) => message.id)).toEqual(['just-arrived']);
 
+    // 4.9: the daily run goes over the account.
+    const daily = await call(world, 'post', CRON, { authorization: `Bearer ${world.env.CRON_SECRET}` });
+    expect(daily.status).toBe(200);
+    await world.settled();
+
     // Nothing went wrong on the way.
-    expect(world.logged).toEqual([]);
+    expect(world.logged.filter((line) => line.level !== 'info')).toEqual([]);
+    expect(database.mistakes).toEqual([]);
   });
 });
 

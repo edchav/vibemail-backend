@@ -1,13 +1,14 @@
 /**
  * The tests that every version of the mirror's stores must pass (CONTRACT.md 7.2): the sync
  * state, the folders and the messages of an account. They use the store interfaces alone.
- * `npm test` runs them on the in-memory stores, and `npm run test:db` will run them on the
- * Supabase stores.
+ * `npm test` runs them on the in-memory stores, and on the Supabase stores with a faked
+ * database. `npm run test:db` runs them on the Supabase stores with a real one.
  *
  * A database may hand a time back in another spelling than it was given, so times are compared
  * as instants and never as text.
  */
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { FOLDERS_PER_PAGE } from '../../src/db/folders';
 import type { FolderStore, FolderTree, TreeFolder } from '../../src/db/folders';
@@ -28,6 +29,10 @@ export interface MirrorStores {
   /** The id of an account that has no rows yet. On a database, this creates its account. */
   newAccount(): Promise<string>;
 }
+
+/** A text with what Postgres does not store, U+0000 and half of a surrogate pair, and a whole pair. */
+const ODD_TEXT = 'zero \u0000, a high half \uD83D, a low half \uDE00, whole \u{1F600}';
+const ODD_TEXT_AS_STORED = 'zero \uFFFD, a high half \uFFFD, a low half \uFFFD, whole \u{1F600}';
 
 const START = Date.parse('2026-12-21T10:00:00.000Z');
 const MINUTE = 60_000;
@@ -380,6 +385,20 @@ export function describeMirrorStores(
         ]);
       });
 
+      test.each(['in setup', 'set up'] as const)(
+        'one is stored for an account that holds none, also when the caller names another as gone (%s)',
+        async (stage) => {
+          const accountId = await account(stage);
+          const stored = subscription({ replaces: [randomUUID()] });
+
+          expect(await stores.syncStates.storeSubscription(accountId, stored)).toBe(true);
+
+          expect((await stores.syncStates.get(accountId))?.subscriptionId).toBe(
+            stored.subscriptionId,
+          );
+        },
+      );
+
       test('a subscription named as gone under an id that no subscription can have is passed over', async () => {
         // Graph lists the subscriptions that a creation replaces (5.4), and the engine passes
         // their ids on as they came. One that has not the form of an id stands for nothing: no
@@ -687,9 +706,9 @@ export function describeMirrorStores(
         const shared = subscription();
         await stores.syncStates.storeSubscription(first, shared);
 
-        await expect(
-          stores.syncStates.storeSubscription(second, { ...shared }),
-        ).rejects.toThrow();
+        await expect(stores.syncStates.storeSubscription(second, { ...shared })).rejects.toThrow(
+          'Another account holds this subscription already.',
+        );
 
         expect((await stores.syncStates.get(second))?.subscriptionId).toBeNull();
         expect(await stores.syncStates.findSubscriptions([shared.subscriptionId])).toEqual([
@@ -789,6 +808,13 @@ export function describeMirrorStores(
           synced: true,
         });
         expect(await stores.folders.get(accountId, 'INBOX')).toBeNull();
+      });
+
+      test('a folder whose name holds what a database cannot store is stored with U+FFFD there', async () => {
+        const accountId = await accountWith([folder('odd', { displayName: ODD_TEXT }), folder('inbox')]);
+
+        const held = await stores.folders.list(accountId);
+        expect(held.map((one) => one.displayName)).toEqual(['Folder inbox', ODD_TEXT_AS_STORED]);
       });
 
       test('a tree from a round that another round has overtaken is not stored', async () => {
@@ -1182,6 +1208,32 @@ export function describeMirrorStores(
         expect(await idsIn(accountId, 'archive')).toEqual(['c']);
         expect(await stores.messages.holds(accountId, 'a')).toBe(true);
         expect(await stores.messages.holds(accountId, 'unknown')).toBe(false);
+      });
+
+      // One such message would otherwise keep the other messages of its call from being stored, each
+      // time the sync comes to it.
+      test('a message that holds what a database cannot store is stored with U+FFFD there', async () => {
+        const accountId = await accountWith([folder('inbox')]);
+        const holding = (text: string): Partial<Message> => ({
+          conversationId: text,
+          internetMessageId: text,
+          subject: text,
+          bodyPreview: text,
+          body: { contentType: 'text', content: text },
+          from: { name: text, address: text },
+          sender: { name: text, address: text },
+          toRecipients: [{ name: text, address: text }],
+          ccRecipients: [{ name: null, address: text }],
+          bccRecipients: [{ name: text, address: text }],
+          replyTo: [{ name: text, address: text }],
+          categories: ['plain', text],
+          webLink: text,
+        });
+
+        await stores.messages.upsert(accountId, [message('odd', holding(ODD_TEXT)), message('plain')]);
+
+        expect(await stores.messages.get(accountId, 'odd')).toMatchObject(holding(ODD_TEXT_AS_STORED));
+        expect(await stores.messages.holds(accountId, 'plain')).toBe(true);
       });
 
       test('a message is not stored when its folder is unknown or not synced', async () => {
@@ -2263,6 +2315,17 @@ export function describeMirrorStores(
           (id) => stores.syncStates.clearCatchUpRequest(id, REQUESTED),
         ],
         [
+          'syncStates.storeSubscription',
+          (id) =>
+            stores.syncStates.storeSubscription(id, {
+              subscriptionId: randomUUID(),
+              expiresAt: LATER,
+              clientStateHash: 'ab'.repeat(32),
+              replaces: [],
+              now: LATER,
+            }),
+        ],
+        [
           'folders.storeTree',
           (id) =>
             stores.folders.storeTree(
@@ -2349,6 +2412,111 @@ export function describeMirrorStores(
             expect(page.messages.map((one) => one.id)).toEqual(['mine']);
           }
         }
+      });
+    });
+
+    // The same inside one account: a statement that has forgotten the id of its folder or of its
+    // message. The two of each pair have the same windows, links and moments.
+    describe('the folders and the messages of one account, of which a method writes one', () => {
+      const WINDOW = '2026-12-01T00:00:00Z';
+      const NEXT_WINDOW = '2026-12-10T00:00:00Z';
+      const LATER = at(10 * MINUTE);
+
+      /** Two folders that are being loaded, and two that are loaded, with a message in each. */
+      const inPairs = async (): Promise<string> => {
+        const accountId = await accountWith(
+          ['new-1', 'new-2', 'loaded-1', 'loaded-2'].map((id) => folder(id)),
+        );
+        for (const id of ['new-1', 'new-2', 'loaded-1', 'loaded-2']) {
+          await stores.folders.beginSetup(accountId, id, { syncedFrom: WINDOW });
+        }
+        for (const number of [1, 2]) {
+          await stores.folders.completeSetup(accountId, `loaded-${number}`, {
+            syncedFrom: WINDOW,
+            deltaLink: 'link-a',
+            now: at(3_000),
+          });
+          await stores.messages.upsert(accountId, [
+            message(`message-${number}`, { parentFolderId: `loaded-${number}` }),
+          ]);
+        }
+        return accountId;
+      };
+
+      const held = async (accountId: string): Promise<Map<string, unknown>> => {
+        const all = new Map<string, unknown>();
+        for (const one of await stores.folders.list(accountId)) {
+          all.set(one.id, one);
+        }
+        for (const id of ['message-1', 'message-2']) {
+          all.set(id, await stores.messages.get(accountId, id));
+        }
+        return all;
+      };
+
+      test.each<[string, string[], (accountId: string) => Promise<unknown>]>([
+        [
+          'folders.beginSetup',
+          ['new-1'],
+          (id) => stores.folders.beginSetup(id, 'new-1', { syncedFrom: NEXT_WINDOW }),
+        ],
+        [
+          'folders.completeSetup',
+          ['new-1'],
+          (id) =>
+            stores.folders.completeSetup(id, 'new-1', {
+              syncedFrom: WINDOW,
+              deltaLink: 'link-b',
+              now: LATER,
+            }),
+        ],
+        [
+          'folders.storeDeltaLink',
+          ['loaded-1'],
+          (id) =>
+            stores.folders.storeDeltaLink(id, 'loaded-1', {
+              previousLink: 'link-a',
+              deltaLink: 'link-b',
+              now: LATER,
+            }),
+        ],
+        [
+          'folders.remove',
+          ['loaded-1', 'message-1'],
+          (id) => stores.folders.remove(id, 'loaded-1'),
+        ],
+        [
+          'messages.upsert',
+          ['message-1'],
+          (id) =>
+            stores.messages.upsert(id, [
+              message('message-1', { parentFolderId: 'loaded-1', subject: 'New', fetchedAt: LATER }),
+            ]),
+        ],
+        [
+          'messages.replaceFolder',
+          ['loaded-1', 'message-1'],
+          (id) =>
+            stores.messages.replaceFolder(id, 'loaded-1', { syncedFrom: NEXT_WINDOW, messages: [] }),
+        ],
+        ['messages.remove', ['message-1'], (id) => stores.messages.remove(id, 'message-1', LATER)],
+        [
+          'messages.setRead',
+          ['message-1'],
+          (id) => stores.messages.setRead(id, 'message-1', { isRead: true, requestedAt: LATER }),
+        ],
+      ])('%s changes %j and nothing else', async (_method, expected, write) => {
+        const accountId = await inPairs();
+        const before = await held(accountId);
+
+        await write(accountId);
+
+        const after = await held(accountId);
+        const changed = [...before.keys()].filter(
+          (id) => !isDeepStrictEqual(before.get(id), after.get(id)),
+        );
+        expect(changed).toEqual(expected);
+        expect(before.size).toBe(6);
       });
     });
   });

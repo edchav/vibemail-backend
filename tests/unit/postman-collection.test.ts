@@ -47,9 +47,9 @@ import { addMail, throughTheWaits } from '../helpers/sync-world';
 // file the same way is not shown here: it is not run.
 //
 // The answers are those of the handlers. A request reaches its handler by the table of the
-// function files of 8.5, and seven of those files are not written yet: they wait for the stores on
-// Supabase. So no engine that runs serves these endpoints yet. The collection says so, and a
-// test below holds it to that for as long as it is so.
+// function files of 8.5, and seven of those files are not written yet: they wait for
+// `@vercel/functions` and for the stub check. So no engine that runs serves these endpoints yet.
+// The collection says so, and a test below holds it to that for as long as it is so.
 //
 // The file is kept by hand, and the tests allow it only the keys that it has, so that what a
 // request sends stays plain to read. An export from the Postman app would not pass them as it

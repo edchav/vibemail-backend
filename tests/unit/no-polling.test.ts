@@ -387,6 +387,8 @@ describe('the timers that the engine makes (5.10)', () => {
    * not what a function file loads from another one.
    */
   const KNOWN: Record<string, string[]> = {
+    // The time limit of a query, cleared with its answer (6.7). When it fires it ends the query.
+    'src/db/client.ts': ['setTimeout'],
     // The time limit of a request for a token (3.3).
     'src/providers/graph/auth.ts': ['setTimeout'],
     // The timer of `sleep`, the time limit of one try of a request to Graph, and the wait

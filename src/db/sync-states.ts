@@ -4,9 +4,9 @@
  * the account's subscription at Graph (5.4): its id, its expiry, and the hash of the `clientState`
  * that its notifications carry. The `clientState` itself is never stored.
  *
- * Server code reaches the table only through this interface (7.2). The in-memory version is in
- * `mirror.memory.ts`. The version on Supabase comes with the table, and has to pass the same
- * tests (`tests/helpers/mirror-store-suite.ts`).
+ * Server code reaches the table only through this interface (7.2). The version on Supabase is in
+ * `sync-states.supabase.ts` and the one in memory, for the tests, in `mirror.memory.ts`. Both
+ * pass the same tests (`tests/helpers/mirror-store-suite.ts`).
  *
  * Every write carries its condition in the statement that makes it (6.7), and changes nothing
  * for an account that has no row. Every time is ISO 8601 in UTC and ends in `Z`. The caller
@@ -34,6 +34,23 @@ export interface SyncState {
   /** When that subscription runs out, unless it is renewed before. */
   subscriptionExpiresAt: string | null;
 }
+
+/** The columns of the sync state: neither the hash, which only the webhook reads, nor the store's own. */
+export type SyncStateColumns = Omit<
+  SyncStateRow,
+  'account_id' | 'client_state_hash' | 'updated_at'
+>;
+
+/** Turns the columns of a row into the sync state. */
+export const syncStateOfColumns = (row: SyncStateColumns): SyncState => ({
+  rootFolderId: row.root_folder_id,
+  foldersDeltaLink: row.folders_delta_link,
+  initialSyncedAt: row.initial_synced_at,
+  catchUpRequestedAt: row.catch_up_requested_at,
+  catchUpStartedAt: row.catch_up_started_at,
+  subscriptionId: row.subscription_id,
+  subscriptionExpiresAt: row.subscription_expires_at,
+});
 
 /** A subscription as the webhook looks it up: whose it is, and what its items must carry (4.8). */
 export interface StoredSubscription {

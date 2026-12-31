@@ -6,8 +6,9 @@
  * has seen that they do not name the engine's own database. A refusal ends the command with its
  * words, and no test runs.
  *
- * Jest calls this file only when it has found a test file. While `tests/integration/` is empty
- * the command ends with Jest's `No tests found`, and the check is not asked.
+ * Jest calls this file only when it has found a test file. Given a name that no file of
+ * `tests/integration/` has, the command ends with Jest's `No tests found`, and the check is not
+ * asked.
  *
  * `npm test` does not come through here: it needs no variable, no database and no network (7.1,
  * 7.3).

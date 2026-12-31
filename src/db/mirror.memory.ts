@@ -5,7 +5,7 @@
  * shape of the tables, and the rules are those of the versions on Supabase.
  */
 import type { Message, MessageSummary } from '../types/message';
-import { FOLDERS_PER_PAGE } from './folders';
+import { FOLDERS_PER_PAGE, folderOfColumns, treeColumns } from './folders';
 import type {
   FolderPage,
   FolderPageRequest,
@@ -33,6 +33,7 @@ import {
   CATCH_UP_CLAIM_MS,
   isSubscriptionId,
   SUBSCRIPTIONS_PER_CALL,
+  syncStateOfColumns,
 } from './sync-states';
 import type {
   NewSubscription,
@@ -81,19 +82,6 @@ const comesAfter = (row: MessageRow, place: MessagePosition): boolean => {
 
 const isPageSize = (limit: number, most: number): boolean =>
   Number.isInteger(limit) && limit >= 1 && limit <= most;
-
-const storedFolder = (row: FolderRow): StoredFolder => ({
-  id: row.id,
-  parentFolderId: row.parent_folder_id,
-  displayName: row.display_name,
-  isHidden: row.is_hidden,
-  wellKnownName: row.well_known_name,
-  synced: row.synced,
-  syncedFrom: row.synced_from,
-  deltaLink: row.delta_link,
-  initialSyncedAt: row.initial_synced_at,
-  lastDeltaAt: row.last_delta_at,
-});
 
 const copyOfMessage = (row: MessageRow): MessageRow => ({
   ...row,
@@ -179,18 +167,7 @@ export function createInMemoryMirror(): InMemoryMirror {
 
       async get(accountId: string): Promise<SyncState | null> {
         const row = syncStates.get(accountId);
-        if (row === undefined) {
-          return null;
-        }
-        return {
-          rootFolderId: row.root_folder_id,
-          foldersDeltaLink: row.folders_delta_link,
-          initialSyncedAt: row.initial_synced_at,
-          catchUpRequestedAt: row.catch_up_requested_at,
-          catchUpStartedAt: row.catch_up_started_at,
-          subscriptionId: row.subscription_id,
-          subscriptionExpiresAt: row.subscription_expires_at,
-        };
+        return row === undefined ? null : syncStateOfColumns(row);
       },
 
       async completeMailboxSetup(accountId: string, now: string): Promise<void> {
@@ -324,12 +301,12 @@ export function createInMemoryMirror(): InMemoryMirror {
 
     folders: {
       async list(accountId: string): Promise<StoredFolder[]> {
-        return [...foldersOf(accountId).values()].sort(byId).map(storedFolder);
+        return [...foldersOf(accountId).values()].sort(byId).map(folderOfColumns);
       },
 
       async get(accountId: string, folderId: string): Promise<StoredFolder | null> {
         const row = foldersOf(accountId).get(folderId);
-        return row === undefined ? null : storedFolder(row);
+        return row === undefined ? null : folderOfColumns(row);
       },
 
       async pageSynced(accountId: string, request: FolderPageRequest): Promise<FolderPage> {
@@ -341,7 +318,7 @@ export function createInMemoryMirror(): InMemoryMirror {
           .filter((row) => row.synced && (afterId === null || row.id > afterId))
           .sort(byId);
         return {
-          folders: listed.slice(0, limit).map((row) => storedFolder(row)),
+          folders: listed.slice(0, limit).map(folderOfColumns),
           more: listed.length > limit,
         };
       },
@@ -364,13 +341,8 @@ export function createInMemoryMirror(): InMemoryMirror {
         for (const folder of tree.folders) {
           const held = folder.synced ? rows.get(folder.id) : undefined;
           rows.set(folder.id, {
-            id: folder.id,
+            ...treeColumns(folder),
             account_id: accountId,
-            parent_folder_id: folder.parentFolderId,
-            display_name: folder.displayName,
-            is_hidden: folder.isHidden,
-            well_known_name: folder.wellKnownName,
-            synced: folder.synced,
             // A synced folder keeps these four. A folder that is not synced loses them.
             synced_from: held?.synced_from ?? null,
             delta_link: held?.delta_link ?? null,

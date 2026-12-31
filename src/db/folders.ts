@@ -2,9 +2,9 @@
  * The folder store: the `folders` table (CONTRACT.md 6.4), one row for each mail folder a
  * folder round has reported, synced or not.
  *
- * Server code reaches the table only through this interface (7.2). The in-memory version is in
- * `mirror.memory.ts`. The version on Supabase comes with the table, and has to pass the same
- * tests (`tests/helpers/mirror-store-suite.ts`).
+ * Server code reaches the table only through this interface (7.2). The version on Supabase is in
+ * `folders.supabase.ts` and the one in memory, for the tests, in `mirror.memory.ts`. Both pass
+ * the same tests (`tests/helpers/mirror-store-suite.ts`).
  *
  * `storeTree` is the SQL function `store_folder_tree` (6.8). Every other write is one statement
  * with its condition in it (6.7). Every method works on one account only. Every time is ISO
@@ -12,6 +12,7 @@
  */
 import type { WellKnownFolderName } from '../types/provider';
 import type { RowOf } from './rows';
+import { storableText } from './text';
 
 /** One row of `folders`. */
 export type FolderRow = RowOf<'folders', { well_known_name: WellKnownFolderName | null }>;
@@ -28,6 +29,22 @@ export interface TreeFolder {
   synced: boolean;
 }
 
+/** A folder under its column names: one element of `p_folders` (6.8). */
+export type TreeColumns = Pick<
+  FolderRow,
+  'id' | 'parent_folder_id' | 'display_name' | 'is_hidden' | 'well_known_name' | 'synced'
+>;
+
+/** Turns a folder of the tree into its columns (6.4). */
+export const treeColumns = (folder: TreeFolder): TreeColumns => ({
+  id: folder.id,
+  parent_folder_id: folder.parentFolderId,
+  display_name: storableText(folder.displayName),
+  is_hidden: folder.isHidden,
+  well_known_name: folder.wellKnownName,
+  synced: folder.synced,
+});
+
 /** A stored folder: what the round said of it, and what its setup and delta rounds left. */
 export interface StoredFolder extends TreeFolder {
   /** The start of the folder's window (5.2). Null until a setup has loaded its first 50. */
@@ -38,6 +55,23 @@ export interface StoredFolder extends TreeFolder {
   initialSyncedAt: string | null;
   lastDeltaAt: string | null;
 }
+
+/** The columns of a stored folder. */
+export type FolderColumns = Omit<FolderRow, 'account_id' | 'updated_at'>;
+
+/** Turns the columns of a row into the stored folder. */
+export const folderOfColumns = (row: FolderColumns): StoredFolder => ({
+  id: row.id,
+  parentFolderId: row.parent_folder_id,
+  displayName: row.display_name,
+  isHidden: row.is_hidden,
+  wellKnownName: row.well_known_name,
+  synced: row.synced,
+  syncedFrom: row.synced_from,
+  deltaLink: row.delta_link,
+  initialSyncedAt: row.initial_synced_at,
+  lastDeltaAt: row.last_delta_at,
+});
 
 /** The most folders one page of the folder list holds (4.7). */
 export const FOLDERS_PER_PAGE = 100;

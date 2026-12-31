@@ -1,8 +1,8 @@
 /**
  * The account store: the part of the `accounts` table that sign-in, the token layer and the
- * daily run use (CONTRACT.md 6.5). Server code reaches the table only through this interface (7.2). The
- * in-memory version is in `accounts.memory.ts`. The version on Supabase comes with the
- * `accounts` table, and has to pass the same tests (`tests/helpers/account-store-suite.ts`).
+ * daily run use (CONTRACT.md 6.5). Server code reaches the table only through this interface (7.2).
+ * The version on Supabase is in `accounts.supabase.ts` and the one in memory, for the tests, in
+ * `accounts.memory.ts`. Both pass the same tests (`tests/helpers/account-store-suite.ts`).
  *
  * Every time is ISO 8601 in UTC and ends in `Z` (6.7).
  */
@@ -12,6 +12,16 @@ export type AccountStatus = 'active' | 'reauth_required';
 
 /** One row of `accounts`. */
 export type AccountRow = RowOf<'accounts', { status: AccountStatus }>;
+
+/**
+ * The time of a write, for `updated_at`. It is later than that of the write before, also when both
+ * fall into one millisecond or the clock was put back: the column changes with every write (6.5),
+ * and a failed refresh tells by it whether the row is still the one that it read (3.3).
+ */
+export const timeAfter = (previous?: string): string => {
+  const earliest = previous === undefined ? 0 : Date.parse(previous) + 1;
+  return new Date(Math.max(Date.now(), earliest)).toISOString();
+};
 
 /** What a completed sign-in stores (4.1, step 7). */
 export interface SignIn {

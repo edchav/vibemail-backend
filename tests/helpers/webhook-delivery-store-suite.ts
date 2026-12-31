@@ -1,7 +1,8 @@
 /**
  * The tests that every version of the store of webhook deliveries must pass (CONTRACT.md 7.2).
- * They use the store interface alone. `npm test` runs them on the in-memory store, and
- * `npm run test:db` will run them on the Supabase store.
+ * They use the store interface alone. `npm test` runs them on the in-memory store, and on the
+ * Supabase store with a faked database. `npm run test:db` runs them on the Supabase store with a
+ * real one.
  *
  * A database may hand a time back in another spelling than it was given, so the store compares
  * times as instants, and so do these tests.

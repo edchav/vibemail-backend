@@ -2,9 +2,9 @@
  * The message store: the `messages` table (CONTRACT.md 6.1), as the sync writes it and as the
  * API reads it.
  *
- * Server code reaches the table only through this interface (7.2). The in-memory version is in
- * `mirror.memory.ts`. The version on Supabase comes with the table, and has to pass the same
- * tests (`tests/helpers/mirror-store-suite.ts`).
+ * Server code reaches the table only through this interface (7.2). The version on Supabase is in
+ * `messages.supabase.ts` and the one in memory, for the tests, in `mirror.memory.ts`. Both pass
+ * the same tests (`tests/helpers/mirror-store-suite.ts`).
  *
  * Every write follows the write rule (5.12), and the condition is part of the write itself:
  * `upsert` is the SQL function `upsert_messages`, `replaceFolder` is `replace_folder_messages`
@@ -14,6 +14,7 @@
  */
 import type { Message, MessageSummary, Recipient } from '../types/message';
 import type { RowOf } from './rows';
+import { storableText } from './text';
 
 /** One row of `messages`. */
 export type MessageRow = RowOf<
@@ -43,23 +44,31 @@ const copyOf = (recipient: Recipient): Recipient => ({
   address: recipient.address,
 });
 
-/** Turns a message into its columns (6.1). Nothing in the result is shared with the message. */
+const storable = (recipient: Recipient): Recipient => ({
+  name: storableText(recipient.name),
+  address: storableText(recipient.address),
+});
+
+/**
+ * Turns a message into its columns (6.1). Nothing in the result is shared with the message. What
+ * people and their mail programs write can hold characters that Postgres cannot (`storableText`).
+ */
 export function messageColumns(message: Message): MessageColumns {
   return {
     id: message.id,
-    conversation_id: message.conversationId,
-    internet_message_id: message.internetMessageId,
+    conversation_id: storableText(message.conversationId),
+    internet_message_id: storableText(message.internetMessageId),
     parent_folder_id: message.parentFolderId,
-    subject: message.subject,
-    body_preview: message.bodyPreview,
+    subject: storableText(message.subject),
+    body_preview: storableText(message.bodyPreview),
     body_content_type: message.body.contentType,
-    body_content: message.body.content,
-    from_recipient: message.from === null ? null : copyOf(message.from),
-    sender: message.sender === null ? null : copyOf(message.sender),
-    to_recipients: message.toRecipients.map(copyOf),
-    cc_recipients: message.ccRecipients.map(copyOf),
-    bcc_recipients: message.bccRecipients.map(copyOf),
-    reply_to: message.replyTo.map(copyOf),
+    body_content: storableText(message.body.content),
+    from_recipient: message.from === null ? null : storable(message.from),
+    sender: message.sender === null ? null : storable(message.sender),
+    to_recipients: message.toRecipients.map(storable),
+    cc_recipients: message.ccRecipients.map(storable),
+    bcc_recipients: message.bccRecipients.map(storable),
+    reply_to: message.replyTo.map(storable),
     received_date_time: message.receivedDateTime,
     sent_date_time: message.sentDateTime,
     last_modified_date_time: message.lastModifiedDateTime,
@@ -68,8 +77,8 @@ export function messageColumns(message: Message): MessageColumns {
     importance: message.importance,
     inference_classification: message.inferenceClassification,
     flag_status: message.flagStatus,
-    categories: [...message.categories],
-    web_link: message.webLink,
+    categories: message.categories.map((category) => storableText(category)),
+    web_link: storableText(message.webLink),
     fetched_at: message.fetchedAt,
   };
 }

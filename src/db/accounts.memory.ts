@@ -2,6 +2,7 @@
  * The account store in memory, for `npm test` (CONTRACT.md 7.2). It keeps rows in the shape of
  * the `accounts` table and follows the same rules as the version on Supabase.
  */
+import { timeAfter } from './accounts';
 import type {
   AccountRow,
   AccountStore,
@@ -10,6 +11,7 @@ import type {
   SealedTokens,
   SignIn,
 } from './accounts';
+import { storableText } from './text';
 
 export interface InMemoryAccountStore extends AccountStore {
   /** A copy of every row, for a test that looks at what is stored. */
@@ -18,12 +20,6 @@ export interface InMemoryAccountStore extends AccountStore {
 
 export function createInMemoryAccountStore(): InMemoryAccountStore {
   const rows = new Map<string, AccountRow>();
-
-  // `updated_at` changes with every write (6.5), also when two writes fall into one millisecond.
-  const timeOfWrite = (previous?: string): string => {
-    const earliest = previous === undefined ? 0 : Date.parse(previous) + 1;
-    return new Date(Math.max(Date.now(), earliest)).toISOString();
-  };
 
   return {
     async saveSignIn(signIn: SignIn): Promise<SaveSignInResult> {
@@ -38,12 +34,12 @@ export function createInMemoryAccountStore(): InMemoryAccountStore {
         throw new Error('The account id belongs to another Microsoft user.');
       }
 
-      const now = timeOfWrite(existing?.updated_at);
+      const now = timeAfter(existing?.updated_at);
       rows.set(signIn.accountId, {
         id: signIn.accountId,
         microsoft_user_id: signIn.microsoftUserId,
         email: signIn.email,
-        display_name: signIn.displayName,
+        display_name: storableText(signIn.displayName),
         status: 'active',
         token_cache_ciphertext: signIn.tokenCacheCiphertext,
         granted_scopes: signIn.grantedScopes,
@@ -73,7 +69,7 @@ export function createInMemoryAccountStore(): InMemoryAccountStore {
       }
       row.token_cache_ciphertext = tokens.tokenCacheCiphertext;
       row.granted_scopes = tokens.grantedScopes;
-      row.updated_at = timeOfWrite(row.updated_at);
+      row.updated_at = timeAfter(row.updated_at);
       return row.updated_at;
     },
 
@@ -84,7 +80,7 @@ export function createInMemoryAccountStore(): InMemoryAccountStore {
       }
       row.status = 'reauth_required';
       row.token_cache_ciphertext = null;
-      row.updated_at = timeOfWrite(row.updated_at);
+      row.updated_at = timeAfter(row.updated_at);
       return true;
     },
 

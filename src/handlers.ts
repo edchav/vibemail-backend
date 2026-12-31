@@ -20,11 +20,7 @@
 import { createCallbackHandler } from './auth/callback';
 import { createLoginHandler } from './auth/login';
 import { createCronHandler } from './cron/maintenance';
-import type { AccountStore } from './db/accounts';
-import type { FolderStore } from './db/folders';
-import type { MessageStore } from './db/messages';
-import type { SyncStateStore } from './db/sync-states';
-import type { WebhookDeliveryStore } from './db/webhook-deliveries';
+import type { Stores } from './db';
 import { frontendOriginOf, readConfig } from './middleware/config';
 import type { Config, Env } from './middleware/config';
 import { jwtEndpoint } from './middleware/endpoint';
@@ -53,14 +49,7 @@ const WEBHOOK_PATHS = ['/webhook/graph', '/api/webhook/graph'];
 // The path of the cron function's file, which the schedule in `vercel.json` calls (8.5).
 const CRON_PATH = '/api/cron/maintenance';
 
-/** Every store of the engine (7.2). */
-export interface Stores {
-  accounts: AccountStore;
-  syncStates: SyncStateStore;
-  folders: FolderStore;
-  messages: MessageStore;
-  deliveries: WebhookDeliveryStore;
-}
+export type { Stores };
 
 export interface HandlersOptions {
   /** The variables of the process (8.1). */

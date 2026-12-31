@@ -1,7 +1,7 @@
 /**
  * The tests that every version of the account store must pass (CONTRACT.md 7.2). They use the
- * store interface alone. `npm test` runs them on the in-memory store, and `npm run test:db`
- * will run them on the Supabase store.
+ * store interface alone. `npm test` runs them on the in-memory store, and on the Supabase store
+ * with a faked database. `npm run test:db` runs them on the Supabase store with a real one.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -40,6 +40,16 @@ export function describeAccountStore(
         throw new Error('The sign-in was not saved.');
       }
       return { signIn, updatedAt: result.updatedAt };
+    };
+
+    /** Does some work while the clock stands still, so all of its writes fall into one moment. */
+    const inOneMoment = async <Result>(work: () => Promise<Result>): Promise<Result> => {
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
+      try {
+        return await work();
+      } finally {
+        clock.mockRestore();
+      }
     };
 
     test('a first sign-in creates an active account with its sealed tokens and scopes', async () => {
@@ -116,6 +126,16 @@ export function describeAccountStore(
       });
     });
 
+    test('a sign-in is saved whose name holds what a database cannot store', async () => {
+      // Postgres stores neither U+0000 nor half of a surrogate pair.
+      const { signIn } = await signedIn({ displayName: 'Some\u0000 One \uD83D' });
+
+      expect(await store.getTokens(signIn.accountId)).toMatchObject({
+        status: 'active',
+        tokenCacheCiphertext: 'v1.sealed-at-sign-in',
+      });
+    });
+
     test('an unknown account has no tokens', async () => {
       expect(await store.getTokens(randomUUID())).toBeNull();
     });
@@ -164,21 +184,25 @@ export function describeAccountStore(
       expect(await store.getTokens(unknown)).toBeNull();
     });
 
-    test('every write gives the account a later updatedAt', async () => {
-      const { signIn, updatedAt: first } = await signedIn();
-      const tokens = { tokenCacheCiphertext: 'v1.sealed', grantedScopes: signIn.grantedScopes };
+    test('every write gives the account a later updatedAt, also when all of them fall into one moment', async () => {
+      const tokens = { tokenCacheCiphertext: 'v1.sealed', grantedScopes: 'Mail.Read' };
 
-      // Three writes with nothing between them: they can fall into one millisecond.
-      const second = await store.updateAccountTokens(signIn.accountId, tokens);
-      const third = await store.updateAccountTokens(signIn.accountId, tokens);
-      const fourth = await store.saveSignIn(signIn);
+      const times = await inOneMoment(async () => {
+        const { signIn, updatedAt: first } = await signedIn();
+        const second = await store.updateAccountTokens(signIn.accountId, tokens);
+        const third = await store.updateAccountTokens(signIn.accountId, tokens);
+        const fourth = await store.saveSignIn(signIn);
+        if (third === null || fourth.status !== 'saved') {
+          throw new Error('A write was not stored.');
+        }
+        await store.markReauthRequired(signIn.accountId, fourth.updatedAt);
+        const fifth = (await store.getTokens(signIn.accountId))?.updatedAt;
+        return [first, second, third, fourth.updatedAt, fifth];
+      });
 
-      const times = [first, second, third, fourth.status === 'saved' ? fourth.updatedAt : null];
       expect(times.every((time) => typeof time === 'string')).toBe(true);
       const instants = times.map((time) => Date.parse(String(time)));
-      expect(instants[1]).toBeGreaterThan(instants[0]);
-      expect(instants[2]).toBeGreaterThan(instants[1]);
-      expect(instants[3]).toBeGreaterThan(instants[2]);
+      expect(instants).toEqual([...new Set(instants)].sort((one, other) => one - other));
     });
 
     test('marking an account for a new sign-in clears its tokens', async () => {
@@ -273,21 +297,42 @@ export function describeAccountStore(
       expect(await store.getTokens(signIn.accountId)).toEqual(before);
     });
 
-    test('a write to one account leaves every other account as it was', async () => {
-      const first = await signedIn({ tokenCacheCiphertext: 'v1.sealed-for-the-first' });
-      const second = await signedIn({ tokenCacheCiphertext: 'v1.sealed-for-the-second' });
+    // Both accounts were stored at the same moment, so nothing but the id tells their rows apart.
+    test.each<[string, (signIn: SignIn, updatedAt: string) => Promise<unknown>]>([
+      [
+        'a later sign-in',
+        (signIn) => store.saveSignIn({ ...signIn, tokenCacheCiphertext: 'v1.sealed-later' }),
+      ],
+      [
+        'a refresh',
+        (signIn) =>
+          store.updateAccountTokens(signIn.accountId, {
+            tokenCacheCiphertext: 'v1.sealed-by-a-refresh',
+            grantedScopes: 'Mail.Read',
+          }),
+      ],
+      [
+        'the end of a grant',
+        (signIn, updatedAt) => store.markReauthRequired(signIn.accountId, updatedAt),
+      ],
+    ])('%s of one account leaves every other account as it was', async (_what, write) => {
+      const [first, second] = await inOneMoment(async () => [await signedIn(), await signedIn()]);
+      const stored = { ...(await store.getTokens(second.signIn.accountId)) };
+      expect(stored.updatedAt).toBe(first.updatedAt);
 
-      await store.updateAccountTokens(first.signIn.accountId, {
-        tokenCacheCiphertext: 'v1.sealed-for-the-first-again',
-        grantedScopes: 'Mail.Read',
-      });
-      await store.markReauthRequired(first.signIn.accountId, first.updatedAt);
+      await write(first.signIn, first.updatedAt);
 
-      expect(await store.getTokens(second.signIn.accountId)).toEqual({
-        status: 'active',
-        tokenCacheCiphertext: 'v1.sealed-for-the-second',
-        grantedScopes: second.signIn.grantedScopes,
-        updatedAt: second.updatedAt,
+      expect(await store.getTokens(first.signIn.accountId)).not.toEqual(stored);
+      expect(await store.getTokens(second.signIn.accountId)).toEqual(stored);
+    });
+
+    test('an account is found by its Microsoft user, whatever characters that id holds', async () => {
+      const microsoftUserId = `a,b).or("c\\d",e.eq.f*%25+${randomUUID()}`;
+      const { signIn } = await signedIn({ microsoftUserId });
+
+      expect(await store.saveSignIn(newSignIn({ microsoftUserId }))).toEqual({
+        status: 'other-account-id',
+        accountId: signIn.accountId,
       });
     });
   });

@@ -5,9 +5,10 @@
  * D27). The work deletes its row when it is done. A row that stays belongs to work that was cut
  * off, and whatever runs a catch-up next finds it (5.10).
  *
- * Server code reaches the table only through this interface (7.2). The in-memory version is in
- * `webhook-deliveries.memory.ts`. The version on Supabase comes with the table, and has to pass
- * the same tests (`tests/helpers/webhook-delivery-store-suite.ts`).
+ * Server code reaches the table only through this interface (7.2). The version on Supabase is in
+ * `webhook-deliveries.supabase.ts` and the one in memory, for the tests, in
+ * `webhook-deliveries.memory.ts`. Both pass the same tests
+ * (`tests/helpers/webhook-delivery-store-suite.ts`).
  *
  * Every write is one statement (6.7). Every time is ISO 8601, and the caller gives it. Times are
  * compared as instants.
