@@ -11,22 +11,10 @@
  * 8601 in UTC and ends in `Z`.
  */
 import type { WellKnownFolderName } from '../types/provider';
+import type { RowOf } from './rows';
 
-/** One row of `folders`. Written by hand until the generated types arrive (7.2). */
-export interface FolderRow {
-  id: string;
-  account_id: string;
-  parent_folder_id: string | null;
-  display_name: string;
-  is_hidden: boolean;
-  well_known_name: WellKnownFolderName | null;
-  synced: boolean;
-  synced_from: string | null;
-  delta_link: string | null;
-  initial_synced_at: string | null;
-  last_delta_at: string | null;
-  updated_at: string;
-}
+/** One row of `folders`. */
+export type FolderRow = RowOf<'folders', { well_known_name: WellKnownFolderName | null }>;
 
 /** A folder as the folder round describes it: the keys of `p_folders` (6.8). */
 export interface TreeFolder {

@@ -13,36 +13,24 @@
  * in `Z`.
  */
 import type { Message, MessageSummary, Recipient } from '../types/message';
+import type { RowOf } from './rows';
 
-/** One row of `messages`. Written by hand until the generated types arrive (7.2). */
-export interface MessageRow {
-  id: string;
-  account_id: string;
-  conversation_id: string | null;
-  internet_message_id: string | null;
-  parent_folder_id: string;
-  subject: string | null;
-  body_preview: string;
-  body_content_type: 'html' | 'text';
-  body_content: string;
-  from_recipient: Recipient | null;
-  sender: Recipient | null;
-  to_recipients: Recipient[];
-  cc_recipients: Recipient[];
-  bcc_recipients: Recipient[];
-  reply_to: Recipient[];
-  received_date_time: string;
-  sent_date_time: string | null;
-  last_modified_date_time: string;
-  is_read: boolean;
-  has_attachments: boolean;
-  importance: 'low' | 'normal' | 'high';
-  inference_classification: 'focused' | 'other' | null;
-  flag_status: 'notFlagged' | 'complete' | 'flagged';
-  categories: string[];
-  web_link: string | null;
-  fetched_at: string;
-}
+/** One row of `messages`. */
+export type MessageRow = RowOf<
+  'messages',
+  {
+    body_content_type: Message['body']['contentType'];
+    from_recipient: Recipient | null;
+    sender: Recipient | null;
+    to_recipients: Recipient[];
+    cc_recipients: Recipient[];
+    bcc_recipients: Recipient[];
+    reply_to: Recipient[];
+    importance: Message['importance'];
+    inference_classification: Message['inferenceClassification'];
+    flag_status: Message['flagStatus'];
+  }
+>;
 
 /** A message under its column names, without `account_id`: one element of `p_messages` (6.8). */
 export type MessageColumns = Omit<MessageRow, 'account_id'>;

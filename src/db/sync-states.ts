@@ -12,20 +12,10 @@
  * for an account that has no row. Every time is ISO 8601 in UTC and ends in `Z`. The caller
  * gives the times that the steps of a catch-up compare (5.10). `updated_at` is the store's own.
  */
+import type { RowOf } from './rows';
 
-/** One row of `sync_states`. Written by hand until the generated types arrive (7.2). */
-export interface SyncStateRow {
-  account_id: string;
-  root_folder_id: string | null;
-  folders_delta_link: string | null;
-  initial_synced_at: string | null;
-  catch_up_requested_at: string | null;
-  catch_up_started_at: string | null;
-  subscription_id: string | null;
-  subscription_expires_at: string | null;
-  client_state_hash: string | null;
-  updated_at: string;
-}
+/** One row of `sync_states`. */
+export type SyncStateRow = RowOf<'sync_states'>;
 
 /** What the sync reads of an account's row. */
 export interface SyncState {

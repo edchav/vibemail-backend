@@ -12,14 +12,11 @@
  * Every write is one statement (6.7). Every time is ISO 8601, and the caller gives it. Times are
  * compared as instants.
  */
+import type { RowOf } from './rows';
 import { CATCH_UP_CLAIM_MS } from './sync-states';
 
-/** One row of `webhook_deliveries`. Written by hand until the generated types arrive (7.2). */
-export interface WebhookDeliveryRow {
-  id: string;
-  account_id: string;
-  received_at: string;
-}
+/** One row of `webhook_deliveries`. */
+export type WebhookDeliveryRow = RowOf<'webhook_deliveries'>;
 
 /** A delivery to note: one for every account with an item that passed (4.8, step 3). */
 export interface WebhookDelivery {

@@ -6,21 +6,12 @@
  *
  * Every time is ISO 8601 in UTC and ends in `Z` (6.7).
  */
+import type { RowOf } from './rows';
 
 export type AccountStatus = 'active' | 'reauth_required';
 
-/** One row of `accounts`. Written by hand until the generated types arrive (7.2). */
-export interface AccountRow {
-  id: string;
-  microsoft_user_id: string;
-  email: string;
-  display_name: string | null;
-  status: AccountStatus;
-  token_cache_ciphertext: string | null;
-  granted_scopes: string;
-  created_at: string;
-  updated_at: string;
-}
+/** One row of `accounts`. */
+export type AccountRow = RowOf<'accounts', { status: AccountStatus }>;
 
 /** What a completed sign-in stores (4.1, step 7). */
 export interface SignIn {
