@@ -1,13 +1,13 @@
 # VibeMail Engine: Contract
 
-Version 1.5, 2026-12-30. It adds four decisions of the owner to version 1.4 (D33 to D36). One changes what the engine does: the endpoints that take a JWT now send `Cache-Control: no-store` (D34). The others settle what the text left open or said in two ways, and the engine already did it so.
+Version 1.6, 2026-12-31. It adds one decision of the owner to version 1.5: on the owner's machine the engine runs on a small server of its own, and no longer under `vercel dev` (D37). The stub check had shown that Microsoft's handshake fails there (8.5). What the engine does has not changed.
 
 This contract defines what the VibeMail Engine must do, before any of its code exists. Two build sessions work from it in parallel: one builds the server logic, the other builds the database schema. [build_sequence.md](build_sequence.md) gives the order of the build and the check that ends each unit (7.7). If code and contract disagree, the contract is right until the project owner changes it. Only the owner changes this file, and both sessions rebase onto a change before continuing.
 
 Two kinds of statement carry a tag, and section 10 lists them all:
 
 - **(A1)** to **(A31)** are defaults chosen while drafting, not requirements the owner stated. Each is listed with the alternative that was considered. To change a default, edit section 10 and the section it points to.
-- (D1) to (D36) are the owner's decisions.
+- (D1) to (D37) are the owner's decisions.
 
 ## Contents
 
@@ -126,7 +126,7 @@ The tests fake Graph and the Microsoft token endpoint at the HTTP boundary. No t
 
 ### 2.3 Live check, local
 
-Run once with a real Outlook.com account that has at least one folder nested two levels deep, with mail in it. The engine runs locally under `vercel dev`, from the schema branch before that branch is merged (7.3), against the development database (8.3). That database is emptied first, so that L1 is a first sign-in. The owner carries the check out (8.4). Microsoft must be able to reach it, so `GRAPH_WEBHOOK_URL` points at a public HTTPS tunnel (8.2). From L3 on, every call to the API carries the JWT from L1 as `Authorization: Bearer <jwt>`. **(A18)**
+Run once with a real Outlook.com account that has at least one folder nested two levels deep, with mail in it. The engine runs on the local server (8.5), from the schema branch before that branch is merged (7.3), against the development database (8.3). That database is emptied first, so that L1 is a first sign-in. The owner carries the check out (8.4). Microsoft must be able to reach it, so `GRAPH_WEBHOOK_URL` points at a public HTTPS tunnel (8.2). From L3 on, every call to the API carries the JWT from L1 as `Authorization: Bearer <jwt>`. **(A18)**
 
 | Step | Do this | Expect | Proves |
 |---|---|---|---|
@@ -141,7 +141,7 @@ Run once with a real Outlook.com account that has at least one folder nested two
 | L9 | `PATCH` an unread message with `{"isRead": true}`. | `200`. Outlook shows the message as read. | AC-5 |
 | L10 | In Outlook, mark that message unread, then read again. | Within 3 minutes each time, `GET /api/v1/messages/{id}` shows `isRead` `false`, then `true`. | AC-5 |
 | L11 | Run the refresh script (7.7) twice for the account, then repeat L9 on another message. | Both runs report a new refresh token, stored exactly as Microsoft returned it. The `PATCH` answers `200`. | AC-1 |
-| L12 | Rename a folder in Outlook, then run `vercel schedules invoke maintenance --local`. | `subscription_expires_at` is later than before, and the folder list shows the new name. | AC-3 |
+| L12 | Rename a folder in Outlook, then call `POST /api/cron/maintenance`, with `CRON_SECRET` in place of the JWT (4.9). | `200`. `subscription_expires_at` is later than before, and the folder list shows the new name. | AC-3 |
 | L13 | Call `GET /api/v1/messages` with no `Authorization` header. Then open the callback URL by hand with a made-up `state`. | `401 UNAUTHENTICATED`. Then a redirect to `FRONTEND_URL` with `#error=OAUTH_STATE_INVALID`. | AC-6 |
 | L14 | Remove the app's access in the Microsoft account's privacy settings. Run the refresh script, then call `GET /api/v1/messages`. Sign in again. | The script reports that Microsoft refused the refresh, and the call answers `401 REAUTH_REQUIRED`. After signing in, the endpoints work. | AC-6 |
 
@@ -1392,19 +1392,19 @@ The order binds the server session, and the order in which the checks are confir
 What each unit brings: **(A28)**
 
 - **Unit 1.** The provider interface (7.6), and with it the store interfaces (7.2). Before that, the toolchain: the type check, which covers `tests/` as well (D30), the linter and a first test run; `npm ci` works with npm's default settings, because Vercel installs the same way; `engines` in `package.json` says Node 26; `.gitignore` is as 7.4 says; and a first `vercel.json` switches off automatic deployments (8.5).
-- **Unit 2.** The JWT, sign-in and the token layer (3.2, 3.3), the login route (4.5), and the callback (4.1) without its steps 8 and 10. Also the rest of `vercel.json` except the schedule, the answer to unknown paths (8.5), and the refresh script described below.
+- **Unit 2.** The JWT, sign-in and the token layer (3.2, 3.3), the login route (4.5), and the callback (4.1) without its steps 8 and 10. Also the rest of `vercel.json` except the schedule, the answer to unknown paths and the local server (8.5), and the refresh script described below.
 - **Unit 3.** The sync of folders and messages (5.1, 5.2, 5.5 to 5.7, 5.10, 5.12). "Read" covers the message list, one message, the folder list and mark-as-read (4.2, 4.4, 4.6, 4.7). The callback gains steps 8 and 10. Mailbox setup (5.3) and the catch-up (5.10) still lack their subscription steps.
 - **Unit 4.** The subscription (5.4), the webhook endpoint (4.8), the processing of notifications and lifecycle events (5.8, 5.9), the look for deliveries that were cut off (5.10), and repair at sign-in (5.11), with the request that step 7 of the callback makes for it. Mailbox setup and the catch-up gain their subscription steps, in the order 5.3 and 5.10 give.
 - **Unit 5.** The daily run (5.13), the cron endpoint (4.9), and the schedule in `vercel.json`.
 - **Unit 6.** Send (4.3).
-- **Unit 7.** Nothing new: each function file has arrived with its unit (8.5). Unit 7 confirms the four core endpoints (4.1 to 4.4) together under `vercel dev`.
+- **Unit 7.** Nothing new: each function file has arrived with its unit (8.5). Unit 7 confirms the four core endpoints (4.1 to 4.4) together on the local server.
 - **Unit 8.** The whole suite on the finished engine: `npm test` and `npm run test:db` with nothing skipped, which is AC-7 (2.2). The database tests run on the Supabase instance kept for tests (8.3). They are written along with the Supabase stores, not at unit 8.
 
 The checks of units 2 to 7 need a real sign-in and real tables, so they run in these four steps:
 
 1. The server session finishes the unit. `npm test`, `npm run test:db`, the linter and the type check pass, the work is committed, and the session gives the owner the steps of the check.
 2. The development database carries the draft migrations that the unit needs (8.2).
-3. The owner starts the engine with `vercel dev` in the server session's working tree, or asks the session to. It runs against the development database (8.3) with the development app registration. For every check from unit 4 on, the owner's tunnel is running as well.
+3. The owner starts the engine with `npm run dev` (8.5) in the server session's working tree, or asks the session to. It runs against the development database (8.3) with the development app registration. For every check from unit 4 on, the owner's tunnel is running as well.
 4. The owner runs the check and confirms it (8.4). The server session then starts the next unit.
 
 Rules for the checks:
@@ -1445,8 +1445,10 @@ The names are those of `.env.example`. If a required variable is missing or malf
 
 Where the values come from:
 
-- On Vercel and under `vercel dev`, from the Vercel project's variables (8.2).
-- Commands that run outside `vercel dev`, such as the refresh script (7.7) and `npm run test:db`, read a git-ignored `.env.local` in the working tree. The owner creates it, or asks a session to run `vercel env pull .env.local`. It also holds the three test variables. A session never prints its contents.
+- On Vercel, from the Vercel project's variables (8.2).
+- On the owner's machine, from a git-ignored `.env` in the working tree, where the course's project has them as well. The local server (8.5) and the refresh script (7.7) read it.
+- `npm run test:db` reads the three test variables from a git-ignored `.env.local` in the working tree.
+- The owner creates both files. A session never prints their contents.
 - Until the UI exists, `FRONTEND_URL` is a placeholder in development, such as `http://localhost:3001`. The checks look at where the browser is sent, not at what that address shows.
 - Nothing uses `GRAPH_WEBHOOK_URL` before unit 4, so a placeholder will do until then.
 
@@ -1456,9 +1458,8 @@ Each item says when it is first needed. The units are those of `build_sequence.m
 
 - **A Microsoft Entra app registration** whose supported account types include personal Microsoft accounts, with a Web platform, a client secret, and a redirect URI equal to `MICROSOFT_REDIRECT_URI`. Microsoft requires an exact match. Use one registration for local development (`http://localhost:<port>`) and another for production. Graph allows only one subscription with the same change types and resource, so two environments that share a registration and a mailbox would take the subscription from each other. The development registration is needed before the check of unit 2, and the production one before gate 3.
 - **A database for each environment** (8.3). The development and test databases are needed in unit 2. They carry the `schema` branch's draft migrations, which are applied before that unit's check and again whenever they change. Neither holds anything that must be kept, so both can be emptied and rebuilt. Migrations are applied with the Supabase CLI. It reaches a hosted project through a sign-in of its own, which the owner does with `supabase login`, and uses none of the variables in 8.1. `npm run db:push` changes the hosted project that the working tree is linked to, so only the development project is ever linked. Any other database is named with `--remote=<ref>`, and production also needs the owner's approval (8.4). The production database, with the merged migrations, is needed before gate 3.
-- **A Vercel project** with the variables above. Browsers and Microsoft must be able to reach the production deployment without signing in to Vercel. The project is needed from the stub check on (8.5), and every folder that `vercel dev` runs in is linked to it. Its Development variables hold the development values and are needed before the check of unit 2, `CRON_SECRET` already for the stub check. `vercel dev` downloads them by itself. Its Production variables are needed before gate 3.
-- **Symbolic links on the owner's Windows machine**, needed from the stub check on (8.5). `vercel dev` and `vercel build` create them when they install Vercel's builders. Windows refuses that unless Developer Mode is on or the terminal runs as administrator, and both commands then stop with `EPERM: operation not permitted, symlink`.
-- **A public HTTPS tunnel** to the local server, running for every check from unit 4 on and for the local live check. Microsoft only delivers notifications to a public HTTPS URL. Use a tunnel whose address stays the same. If the address changes, update `GRAPH_WEBHOOK_URL`, empty the development database and sign in again, because the stored subscription still points at the old address and the engine keeps it until it expires (5.4).
+- **A Vercel project** with the variables above as its Production variables, needed before gate 3. Browsers and Microsoft must be able to reach the production deployment without signing in to Vercel. A local run uses neither the project nor its variables (8.1).
+- **A public HTTPS tunnel** to the local server (8.5), running for every check from unit 4 on and for the local live check. Microsoft only delivers notifications to a public HTTPS URL. Use a tunnel whose address stays the same. If the address changes, update `GRAPH_WEBHOOK_URL`, empty the development database and sign in again, because the stored subscription still points at the old address and the engine keeps it until it expires (5.4).
 - **A test mailbox**, needed before the check of unit 2. From unit 3 on it needs at least one folder nested two levels deep, with mail in it.
 
 ### 8.3 One database per environment
@@ -1483,10 +1484,9 @@ Some steps need a person, or the owner's accounts. **(A26)**
 | Step | Who |
 |---|---|
 | Create the app registrations, the databases and the Vercel project, enter their secrets, and sign in the command line tools of Supabase and Vercel | The owner. A session may prepare the commands and list the values that are needed. It never types, prints or commits a secret. |
-| Allow symbolic links in Windows (8.2) | The owner. A session does not change Windows settings. |
 | Apply the `schema` branch's draft migrations to the development and test databases, and empty the development database when a check needs it (7.7, 8.2) | The owner, or the schema session when the owner asks |
-| Link a working tree to the Vercel project with `vercel link`, and run `vercel pull` or `vercel env pull` where a step needs it (8.1, 8.5) | The owner, or a session when the owner asks |
-| Start the engine with `vercel dev` for a check, and run the tunnel (7.7) | The owner. The server session may start `vercel dev` when the owner asks. |
+| Link a working tree to the Vercel project with `vercel link`, and run `vercel pull` or `vercel env pull` where a step needs it (8.5) | The owner, or a session when the owner asks |
+| Start the engine with `npm run dev` for a check, and run the tunnel (7.7) | The owner. The server session may start the engine when the owner asks. |
 | Run and confirm the check of each unit (7.7) | The owner. A session may run the parts that need no Microsoft sign-in when the owner asks, and the owner still confirms the check. |
 | Approve each gate in 7.3: that the server logic is done, the review and merge of the `schema` branch, the migration of the production database, and the production deployment | The owner. A session merges into `main`, migrates the production database or deploys to production only after that approval. |
 | Sign in to Microsoft, and act inside Outlook during the live check (2.3) | The owner. A session never enters a Microsoft password. |
@@ -1531,7 +1531,7 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 ```
 
 - **Handlers.** A handler takes a web-standard `Request` and returns a `Response`, and its file exports it as `export default { fetch: handler }`. In this form the engine reads the request body itself, so the size limit and the answer to a malformed body (3.5) are its own. A body over the limit is read to its end, without being kept, and only then refused. An answer in the middle of an upload breaks the connection, and the client sees a network error instead of the `413`. In the older `(req, res)` form Vercel parses the body, which the tests could not reproduce. Each handler checks the method itself, and answers any other method with `404 NOT_FOUND`.
-- **Tests.** A small helper in `tests/` puts the handlers behind a local HTTP server with the paths above, so that supertest can call them.
+- **Tests.** A small helper in `tests/` puts the handlers behind the local server described below, so that supertest can call them.
 - **Fixed file names.** No file name contains a parameter, such as `[id].ts`. Vercel matches such files only after the rewrites, so the last rewrite would answer their requests with a `404`. The function for one message takes the id from the path of the request.
 - **`public/`** holds a single `robots.txt` that keeps search engines out. If the folder did not exist, Vercel would serve the root of the repository, and with it the source code and these documents.
 - **No build script.** Vercel compiles the files in `api/` itself. Without the empty `buildCommand` it would also run the `build` script in `package.json`, whose output nothing uses. (D31)
@@ -1540,18 +1540,25 @@ Vercel turns every file in `api/` into a function. These are the files: **(A31)*
 - **The schedule** runs at 03:00 UTC. It calls the path with `POST` and sends `CRON_SECRET` by itself. Its name stays `maintenance`, because renaming it resets its history.
 - The functions behind the first two rewrites also answer at their own paths, `/api/webhook/graph` and `/api/v1/messages/item`. That does no harm, because the same checks apply there.
 
-**The stub check.** Vercel's CLI does not run on the owner's machine yet (8.2), so part of this section rests on the documentation alone. The server session's first task in unit 2 is therefore a throwaway stub: the `vercel.json` above, with function files that only report what they receive. It is not committed. It has to show that:
+**The local server.** `npm run dev` compiles the engine and starts it on the owner's machine, for the unit checks (7.7) and the local live check (2.3). The server is a small program in `scripts/`. It loads the function files above into one process and routes by the rewrites of `vercel.json`. A function gets the path, the query string and the body as the caller sent them. (D37)
+
+- It answers at `http://localhost:3000`, or at the port that the variable `PORT` names, and only to the machine it runs on. Microsoft reaches it through the tunnel (8.2).
+- It reads the variables from `.env` when it starts (8.1). A change to that file or to the code takes effect after a restart.
+- It runs no schedule. The daily run starts when the cron endpoint is called, as in L12.
+- Work that follows an answer needs no `waitUntil` there, because the process goes on running.
+
+**The stub check.** Part of this section rested on the documentation alone. Before the function files were written, a throwaway stub was therefore tried: the `vercel.json` above, with function files that only report what they receive. That was on 2026-12-30, with version 69.2.0 of Vercel's CLI, and the stub is not committed. It showed that:
 
 1. `vercel build` succeeds with TypeScript 7, runs no build script, and turns every file in `api/` into a function;
-2. under `vercel dev`, each path in the table reaches its function, and after a rewrite the function still sees the path and the query string that the caller sent;
-3. the body of a `POST` reaches the handler unchanged;
+2. under `vercel dev`, each path in the table reaches its function, and after a rewrite the function still sees the path that the caller sent, but every `+` in the query string has become `%2B`;
+3. the body of a `POST` reaches the handler unchanged, unless it is sent in chunks: `vercel dev` answers that with a `500` of its own;
 4. an unknown path reaches `api/not-found.ts`, and `/package.json` is not served;
 5. `vercel schedules invoke maintenance --local` reaches the cron function with the `Authorization` header; and
 6. work passed to `waitUntil` still finishes after the response has been sent.
 
-It also finds out which variables a function sees under `vercel dev` when the working tree holds a `.env` or `.env.local` file. The documentation does not say.
+Points 2 and 3 did not pass in full. Microsoft writes the spaces of its `validationToken` as `+`. Under `vercel dev` the handshake (4.8) is therefore answered with the wrong text, Graph creates no subscription, and the sign-in ends with `SYNC_SETUP_FAILED`. An answer also takes 2 to 5 seconds there, because `vercel dev` starts a process for every request, and Microsoft gives a notification 3 seconds. That is why the engine runs on the local server. (D37) What a deployment does with a `+` has not been tried (10.3).
 
-If one of the six points fails, the session stops and tells the owner, who amends this section. `vercel build` works from the `.vercel/` folder, which `vercel pull` fills from the linked project, variables included. A session runs `vercel pull` only when the owner asks, and `.vercel/` stays out of git.
+`vercel build` works from the `.vercel/` folder, which `vercel pull` fills from the linked project, variables included. A session runs `vercel pull` only when the owner asks, and `.vercel/` stays out of git.
 
 ## 9. Out of scope
 
@@ -1613,7 +1620,7 @@ None of these is built, and none is needed for the acceptance criteria.
 | D26 | The migrations live in `supabase/migrations/`, and the schema session owns the folder `supabase/` in place of `migrations/`, which the owner's rules first named. The Supabase CLI reads migrations from no other folder. (7.1) |
 | D27 | Before the engine answers a webhook delivery, it notes it in a small table, `webhook_deliveries`. If the work is then cut off, the next event finds the note and runs a catch-up. Nothing else would show that mail is missing, because Microsoft does not send an accepted delivery again and the engine never polls. The cost is a fifth table, and one read and two short writes for each delivery. (4.8, 5.10, 6.6) |
 | D28 | The generated database types live in `src/types/database.ts`, where the course's project has them, in place of a folder `types/` at the top level, which the owner's rules first named. It is the only file in `src/` that the schema session writes. (7.1, 7.2) |
-| D29 | The folder layout follows the course this project is built alongside, [JacintoDesign/vibemail-backend](https://github.com/JacintoDesign/vibemail-backend), which does for Gmail what this engine does for Outlook. Where it differs, this contract gives the reason: the migrations are in `supabase/migrations/` (D26), no file in `api/` has a parameter in its name (A31), and `scripts/` holds the refresh script for the check of unit 2 (7.7). (3) |
+| D29 | The folder layout follows the course this project is built alongside, [JacintoDesign/vibemail-backend](https://github.com/JacintoDesign/vibemail-backend), which does for Gmail what this engine does for Outlook. Where it differs, this contract gives the reason: the migrations are in `supabase/migrations/` (D26), no file in `api/` has a parameter in its name (A31), and `scripts/` holds the local server (D37) and the refresh script for the check of unit 2 (7.7). (3) |
 | D30 | TypeScript 7 is the only TypeScript version. `ts-jest` does not run on it, so `@swc/jest` compiles the tests. It does not check types, so the type check covers `tests/` as well, through a `tsconfig.test.json` like the one in the course's project. (7.7) |
 | D31 | Vercel runs no build script. `buildCommand` is empty in `vercel.json`, as in the course's project, and the `build` script in `package.json` is for local use. (8.5) |
 | D32 | `vercel.json` names the install command, `npm install`, as in the course's project. Vercel runs the same command by itself where there is a `package-lock.json`, so a deployment installs as before. (8.5) |
@@ -1621,8 +1628,9 @@ None of these is built, and none is needed for the acceptance criteria.
 | D34 | Every response of the endpoints that take a JWT carries `Cache-Control: no-store`, so no cache keeps mail. (3.2) |
 | D35 | A delta link that Graph answers with `syncStateNotFound` is only a lost link, also with the status `404`: the folder is loaded again, and it is deleted when that shows that it is gone. (5.10) |
 | D36 | Seven places were worded as the engine works: a `lifecycleEvent` of `null` (4.8); no wait for a `Retry-After` of more than 60 seconds, and another try after a refused token request (3.4); the two limits of `details` (4.3); and the host `localhost`, in any case and to the letter, for a cookie without `Secure` (3.2). |
+| D37 | On the owner's machine the engine runs on a small server of its own, `npm run dev`, which loads the function files into one process. It was to run under `vercel dev`, as the course's project does. The stub check showed that Microsoft's handshake fails there, and that an answer takes longer than Microsoft allows for a notification. (8.5) |
 
-D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, and D33 to D36 on 2026-12-30.
+D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A4, A15 and A24 of version 1.1, and those four numbers now stand for other defaults on the same subjects. D21 to D26 settle what those rules left open, and D27 closes a gap that a review found. The owner confirmed all seven as proposed, on the same day. D28 to D31 were made on 2026-12-17, after a comparison with the course's project. D32 was made on 2026-12-28, D33 to D36 on 2026-12-30, and D37 on 2026-12-31.
 
 ### 10.2 Defaults chosen while drafting
 
@@ -1645,7 +1653,7 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 | A15 | Supabase serves as the database only: no Supabase Auth, and Row Level Security on with no policies. | Let Supabase Auth issue the JWT; policies per user. | The user signs in with Microsoft, and the engine issues the JWT itself. The browser never talks to Supabase, so there is nothing a policy would have to allow. | 6.7 |
 | A16 | Every file the owner's rules do not assign belongs to the server session. The sessions meet in section 6 and in the databases that carry the draft migrations. The local live check runs on the `schema` branch before that branch is merged. | The schema session writes the database tests; draft migrations are copied to `main` early; the live check after everything is merged. | The owner's rules keep the schema session to its own folders. With the draft migrations in the databases only, no unreviewed schema reaches `main`. A live check before the merge means that what it finds is fixed before the merge. | 7 |
 | A17 | "Clean and sequential" means linear history, the server session's commits before the `schema` branch's, later fixes last, and Conventional Commits from unit 1 on. A push deploys nothing. | Squash each branch into one commit; rewrite the commits made before the build; let Vercel deploy every push to `main`. | It keeps each step reviewable and makes the sequencing rule visible in the log. The server session commits to `main`, so automatic deployments would reach production without the owner's approval. | 7.4, 8.5 |
-| A18 | The local live check runs under `vercel dev` with a tunnel. The deployed check proves only that the API is reachable and closed to strangers, and that the schedule is active. | Run the whole live check against the deployment. | The owner asked for a local live check, and for the deployment to be reachable. | 2.3, 2.4 |
+| A18 | The local live check runs on the local server (D37) with a tunnel. The deployed check proves only that the API is reachable and closed to strangers, and that the schedule is active. | Run the whole live check against the deployment. | The owner asked for a local live check, and for the deployment to be reachable. | 2.3, 2.4 |
 | A19 | Statuses `413`, `429`, `502` and `504` are used for provider failures. | Fold them into `400` and `500`. | The UI needs to tell "wait and retry" from "broken". | 3.5, 3.6 |
 | A20 | Limits: 10-second timeouts, 3 attempts for background requests, no wait of more than 60 seconds between them, subject 255 characters, 500 recipients, 1 MB send body. | Other values. | 500 recipients is Exchange Online's per-message limit. The rest are conservative starting points. | 3.4, 4.3 |
 | A21 | The folder tree is refreshed during setup, in every catch-up, when a notification names an unknown folder, and once a day. | A refresh endpoint for the UI; refreshing every few minutes. | Graph cannot push folder changes. These triggers catch new folders as soon as mail lands in them, and the daily run already exists. A rename can take up to a day to show. | 5.5 |
@@ -1655,14 +1663,14 @@ D13 to D20 are the owner's rules of 2026-12-15. They replaced the defaults A2, A
 | A25 | Production, development and test each have their own database. The database tests use variables of their own. | One Supabase project for everything. | A refresh token works only with the app registration that obtained it, so on a shared database production's daily run would break the development account. The tests need a database they may empty. | 8.3 |
 | A26 | The owner creates the accounts, approves every gate, and does the sign-in and Outlook steps of the live check. | Sessions merge, migrate and deploy on their own once the checks pass. | Those steps are hard to undo, are visible outside the repository, or need the owner's password. | 8.4 |
 | A27 | The provider interface covers the fourteen operations the engine asks of Microsoft, in the engine's own shapes. Webhook payloads are read outside it, and only the Graph implementation is built. | An interface that also reads webhook deliveries; an interface with no fixed list of operations. | Unit 1's check asks for "all required methods", which needs a list to count against. The webhook payloads are already specified as Graph's own. | 7.6 |
-| A28 | How the sessions carry out the build sequence. Unit 1 also makes the toolchain work. Mark-as-read and the read endpoints belong to unit 3, and the callback grows across units 2 to 4. Each function file arrives with its unit, so unit 7 confirms the four core endpoints together and adds nothing. Every check runs under `vercel dev`, the checks of units 3 and 4 start from an emptied development database, and the refresh script is committed. | Leave the division to the sessions; start the engine some other way until unit 7. | The build sequence names layers, not endpoints or files, and both sessions need the same answer. The checks of units 2 to 6 need a running engine, and one way of running it locally keeps the unit checks and the live check alike. | 7.7 |
+| A28 | How the sessions carry out the build sequence. Unit 1 also makes the toolchain work. Mark-as-read and the read endpoints belong to unit 3, and the callback grows across units 2 to 4. Each function file arrives with its unit, so unit 7 confirms the four core endpoints together and adds nothing. Every check runs on the local server (D37), the checks of units 3 and 4 start from an emptied development database, and the refresh script is committed. | Leave the division to the sessions; start the engine some other way until unit 7. | The build sequence names layers, not endpoints or files, and both sessions need the same answer. The checks of units 2 to 6 need a running engine, and one way of running it locally keeps the unit checks and the live check alike. | 7.7 |
 | A29 | Three SQL functions do the upsert of messages, the replacement of a folder's messages and the storing of a folder tree. | Read, compare in the engine, then write; delete and insert in separate calls. | Between two calls another delivery can write the same message, work that is cut off can leave a folder empty, and two folder rounds that overlap can leave a mixture of both. | 6.8 |
 | A30 | One origin may call the API from a browser, the origin of `FRONTEND_URL`, and it does so without cookies. | A list of origins; a proxy that puts the UI and the API on one origin. | There is one UI, and a JWT in a header needs neither cookies nor a shared origin. | 3.2 |
 | A31 | Every function file has a fixed name. Handlers take a web-standard `Request` and return a `Response`. | `[id].ts` for one message; the `(req, res)` form; one function that does the routing for all paths. | Files with a parameter in their name cannot be combined with a rewrite that answers unknown paths. The web-standard form is the one Vercel documents first, and it leaves the request body to the engine. | 8.5 |
 
 ### 10.3 Facts this contract relies on
 
-Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself. The facts about TypeScript 7, the Supabase CLI's `--remote` and Vercel's `build` script were checked on 2026-12-17. Vercel's install command was checked on 2026-12-28.
+Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-14 and 2026-12-15. What is said about the behaviour of an installed package was checked on 2026-12-15 in the package itself. The facts about TypeScript 7, the Supabase CLI's `--remote` and Vercel's `build` script were checked on 2026-12-17. Vercel's install command was checked on 2026-12-28. What is said about `vercel dev` was seen in the stub check on 2026-12-30 (8.5).
 
 **Microsoft Graph**
 
@@ -1699,7 +1707,7 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 - A request body over 4.5 MB is refused with Vercel's own `413`, and a response is limited to 4.5 MB as well.
 - `waitUntil` keeps work alive after the response, up to the function's time limit, which is 300 seconds by default. Outside Vercel it does nothing.
 - `git.deploymentEnabled: false` in `vercel.json` stops a push from creating deployments.
-- `vercel dev` downloads the linked project's Development variables by itself. `vercel pull` stores project settings and variables under `.vercel/` for `vercel build`.
+- `vercel dev` 69.2.0 gives a function the variables of `.env`, and never those of `.env.local`. A `.env` that sets any variable takes the place of the linked project's variables. `vercel pull` stores project settings and variables under `.vercel/` for `vercel build`.
 - The `build` script in `package.json` runs in a deployment unless `buildCommand` in `vercel.json` overrides it.
 - Where there is a `package-lock.json` and no lockfile of another package manager, Vercel installs with `npm install`. `installCommand` in `vercel.json` overrides the install command of the project's settings, and an empty value skips the installation.
 
@@ -1711,7 +1719,8 @@ Checked against the documentation of Microsoft, Supabase and Vercel on 2026-12-1
 
 **Not confirmed**
 
-- The six points of the stub check, and the question about `.env` (8.5).
+- What a deployment does with a `+` in a query string. If it becomes `%2B`, as under `vercel dev` (8.5), Microsoft's handshake fails there too, and the first sign-in of an account ends with `SYNC_SETUP_FAILED`.
+- That Microsoft writes the spaces of a `validationToken` as `+`. Its documentation does not say, but the requests that people quote in public bug reports have it so. The engine reads `+` and `%20` alike.
 - How Microsoft spells the scopes in the token response for a personal account. The engine works with either spelling (3.3, T1.6).
 - That the folder delta at the root returns nested subfolders in one list. Microsoft's guide says it synchronises all mail folders, and live check L3 proves it. If it does not, Graph's per-folder form (`/me/mailFolders/{id}/childFolders/delta`) is the alternative, and the owner amends 5.5. The owner can settle this before the build starts: sign in to Microsoft's Graph Explorer with the mailbox's account, run the request in step 1 of 5.5, and look for a folder that sits inside another folder.
 - Which change type Graph reports when a message moves between folders. The engine does not depend on it (5.8).
