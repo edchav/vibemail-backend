@@ -435,4 +435,23 @@ describe('the files around the variables (7.4, 8.1)', () => {
     // No other line takes a file back out: a later `!.env.local` would undo the lines above.
     expect(lines.filter((line) => line.startsWith('!'))).toEqual(['!.env.example']);
   });
+
+  // The command that deploys does not read .gitignore. Without this file it uploads .env.
+  test('.vercelignore lets a deployment upload only what it is built from, and no .env file', () => {
+    const lines = textOf('.vercelignore')
+      .split(/\r?\n/)
+      .filter((line) => line !== '' && !line.startsWith('#'));
+
+    expect(lines).toEqual([
+      '/*',
+      '!/api',
+      '!/src',
+      '!/public',
+      '!/package.json',
+      '!/package-lock.json',
+      '!/tsconfig.json',
+      '!/vercel.json',
+      '.env*',
+    ]);
+  });
 });

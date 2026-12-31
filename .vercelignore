@@ -1,0 +1,13 @@
+# What a deployment uploads: only the files that it is built from. The course has no such file.
+# It is needed because Vercel's CLI does not read .gitignore: without it, `vercel --prod` uploads
+# .env and every other file that git ignores.
+/*
+!/api
+!/src
+!/public
+!/package.json
+!/package-lock.json
+!/tsconfig.json
+!/vercel.json
+# No file with secrets, not even inside a folder named above.
+.env*
