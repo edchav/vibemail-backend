@@ -96,8 +96,6 @@ export type WellKnownFolderName =
   | 'conflicts'
   | 'localfailures'
   | 'serverfailures'
-  | 'scheduled'
-  | 'clutter'
   | 'searchfolders'
   | 'recoverableitemsdeletions';
 

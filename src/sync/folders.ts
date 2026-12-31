@@ -10,7 +10,9 @@ import type { Work } from './work';
 
 /**
  * The part each well-known folder has in the sync (5.1). The engine asks Graph for every name
- * here, because Graph does not say on a folder which one it is.
+ * here, because Graph does not say on a folder which one it is. Two of Microsoft's names are left
+ * out on purpose, `clutter` and `scheduled`: asking for them most likely makes Outlook create the
+ * folders (D38).
  */
 const ROLE: Record<WellKnownFolderName, 'root' | 'synced' | 'excluded'> = {
   msgfolderroot: 'root',
@@ -26,8 +28,6 @@ const ROLE: Record<WellKnownFolderName, 'root' | 'synced' | 'excluded'> = {
   conflicts: 'excluded',
   localfailures: 'excluded',
   serverfailures: 'excluded',
-  scheduled: 'excluded',
-  clutter: 'excluded',
   searchfolders: 'excluded',
   recoverableitemsdeletions: 'excluded',
 };

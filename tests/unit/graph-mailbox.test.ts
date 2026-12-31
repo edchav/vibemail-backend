@@ -210,7 +210,7 @@ describe('findWellKnownFolder', () => {
   test('a name the mailbox has no folder for is null', async () => {
     const world = await createGraphWorld();
 
-    expect(await world.mailbox('interactive').findWellKnownFolder('clutter')).toBeNull();
+    expect(await world.mailbox('interactive').findWellKnownFolder('syncissues')).toBeNull();
     expect(world.graph.requests).toHaveLength(1);
   });
 
@@ -2200,10 +2200,10 @@ describe('the requests of one unit of work (3.4)', () => {
     'junkemail',
     'outbox',
     'conversationhistory',
-    'clutter',
-    'scheduled',
     'syncissues',
     'conflicts',
+    'localfailures',
+    'serverfailures',
   ];
 
   test('are never more than four in flight', async () => {

@@ -23,8 +23,6 @@ const EXCLUDED = [
   'conflicts',
   'localfailures',
   'serverfailures',
-  'scheduled',
-  'clutter',
   'searchfolders',
   'recoverableitemsdeletions',
 ];
@@ -153,6 +151,32 @@ describe('the folder round (5.5)', () => {
       expect(folders.get(id)).toMatchObject({ wellKnownName: name, synced: false });
       expect(folders.get('below')).toMatchObject({ wellKnownName: null, synced: false });
       expect(folders.get('beside')).toMatchObject({ wellKnownName: null, synced: true });
+    });
+
+    // After the first sign-in of a real mailbox, both were new folders in Outlook. Asking for
+    // them by name most likely made them (D38).
+    it.each(['clutter', 'scheduled'])('never asks for the folder named %s', async (name) => {
+      const { graph } = world;
+      await round();
+      // The names are asked for again when a folder is new.
+      graph.addFolder({ id: 'travel', displayName: 'Travel' });
+      await round();
+
+      const asked = lookups(graph.requests);
+      expect(asked.filter((one) => one === 'archive')).toHaveLength(2);
+      expect(asked).not.toContain(name);
+    });
+
+    it("syncs Clutter and Snoozed like the user's own folders, in a mailbox that has them", async () => {
+      const { graph } = world;
+      graph.addFolder({ id: 'clutter-id', displayName: 'Clutter', wellKnownName: 'clutter' });
+      graph.addFolder({ id: 'snoozed-id', displayName: 'Snoozed', wellKnownName: 'scheduled' });
+
+      await round();
+
+      const folders = await stored();
+      expect(folders.get('clutter-id')).toMatchObject({ wellKnownName: null, synced: true });
+      expect(folders.get('snoozed-id')).toMatchObject({ wellKnownName: null, synced: true });
     });
 
     it('does not sync a folder whose parent it does not know, nor a folder below it', async () => {
@@ -345,13 +369,13 @@ describe('the folder round (5.5)', () => {
       const { graph } = world;
       await round();
       // Outlook makes a folder of its own, and after that a known folder changes.
-      graph.addFolder({ id: 'scheduled-id', displayName: 'Scheduled', wellKnownName: 'scheduled' });
+      graph.addFolder({ id: 'conflicts-id', displayName: 'Conflicts', wellKnownName: 'conflicts' });
       graph.changeFolder('archive-id', { displayName: 'Archiv' });
 
       await round();
 
-      expect((await stored()).get('scheduled-id')).toMatchObject({
-        wellKnownName: 'scheduled',
+      expect((await stored()).get('conflicts-id')).toMatchObject({
+        wellKnownName: 'conflicts',
         synced: false,
       });
     });
